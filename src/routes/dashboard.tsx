@@ -96,14 +96,15 @@ function Dashboard() {
         .eq("id", user.id)
         .maybeSingle();
       if (!profile?.is_unlimited) {
-        const FREE_DAILY_CAP = 3;
-        const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        // Three free analyses per account, then Pro. This is a lifetime
+        // allowance, not a rolling 24h window: a per-day cap that resets
+        // forever never asks anyone to pay, which is not a business.
+        const FREE_TOTAL_CAP = 3;
         const { count, error: countErr } = await supabase
           .from("analyses")
           .select("id", { count: "exact", head: true })
-          .eq("user_id", user.id)
-          .gte("created_at", since);
-        if (!countErr && (count ?? 0) >= FREE_DAILY_CAP) {
+          .eq("user_id", user.id);
+        if (!countErr && (count ?? 0) >= FREE_TOTAL_CAP) {
           throw new Error("DAILY_CAP_REACHED");
         }
       }
@@ -148,7 +149,7 @@ function Dashboard() {
       if (id) navigate({ to: "/analysis/$id", params: { id } });
     } catch (err: any) {
       if (err.message === "DAILY_CAP_REACHED") {
-        toast.error("Daily limit reached (3 analyses per 24h on the free tier).", {
+        toast.error("You have used your 3 free analyses. Pro is $10/month for unlimited.", {
           action: { label: "Upgrade", onClick: () => setShowPricing(true) },
         });
       } else {
@@ -232,7 +233,7 @@ function Dashboard() {
       } catch (err: any) {
         console.error(`Bulk: failed ${urls[i]}: ${err.message}`);
         if (err.message === "DAILY_CAP_REACHED") {
-          toast.error("Daily limit reached (3 analyses per 24h on the free tier).", {
+          toast.error("You have used your 3 free analyses. Pro is $10/month for unlimited.", {
             action: { label: "Upgrade", onClick: () => setShowPricing(true) },
           });
           break;
@@ -568,12 +569,12 @@ function Dashboard() {
               </button>
             </div>
             <p className="text-sm text-muted-foreground mb-5">
-              The free tier includes 3 analyses per 24 hours. Pro removes the cap — every feature,
-              unlimited videos, no surprises.
+              Every account includes 3 free analyses. After that, Pro is $10 a month for every
+              feature, unlimited videos, and no surprises.
             </p>
             <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(100%, 1fr))" }}>
               {([
-                { id: "monthly", name: "Monthly", price: "$9", per: "/month", note: "Cancel anytime" },
+                { id: "monthly", name: "Monthly", price: "$10", per: "/month", note: "Cancel anytime" },
                 { id: "yearly", name: "Yearly", price: "$79", per: "/year", note: "Save over 2 months vs monthly" },
                 { id: "lifetime", name: "Lifetime", price: "$199", per: "once", note: "Best value — pay once, Pro forever" },
               ] as const).map((plan) => (

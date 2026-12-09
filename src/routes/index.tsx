@@ -36,7 +36,7 @@ const FAQ_ITEMS = [
   {
     question: "What happens after my 3 free analyses?",
     answer:
-      "Your 3 free analyses let you experience the full product with no restrictions. After that, you can upgrade to a paid plan for unlimited analyses. We\u2019ll show you pricing options in your dashboard \u2014 no surprise charges.",
+      "Your 3 free analyses let you experience the full product with no restrictions. After that, Pro is $10 a month for unlimited analyses. We\u2019ll show you pricing options in your dashboard \u2014 no surprise charges.",
   },
   {
     question: "What export formats are available?",
@@ -157,8 +157,25 @@ function Landing() {
         </section>
 
         {/* Footer */}
-        <footer className="border-t border-border/60 py-8 text-center text-xs text-muted-foreground">
-          &copy; {new Date().getFullYear()} TubeScribe. All rights reserved.
+        <footer className="border-t border-border/60 py-10 text-center text-xs text-muted-foreground">
+          <div className="mb-5 flex justify-center">
+            <a
+              href="https://supadata.ai/r/J0FHB3KK"
+              rel="sponsored noopener"
+              target="_blank"
+            >
+              <img
+                src="https://supadata.ai/badge/powered-by-supadata-light.svg"
+                alt="Powered by Supadata"
+                width={232}
+                height={54}
+                loading="lazy"
+              />
+            </a>
+          </div>
+          <p>
+            &copy; {new Date().getFullYear()} TubeScribe. All rights reserved.
+          </p>
         </footer>
       </main>
     </div>

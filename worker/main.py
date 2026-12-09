@@ -76,7 +76,7 @@ DEEPGRAM_API_KEY         = os.environ.get("DEEPGRAM_API_KEY", "")
 # ── Stripe monetization (monthly / yearly / lifetime) ────────────────────────
 STRIPE_SECRET_KEY    = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
-STRIPE_PRICE_MONTHLY  = os.environ.get("STRIPE_PRICE_MONTHLY",  "price_1UCA59LqbDDXxFmBPnbI3yz9")  # $9/mo
+STRIPE_PRICE_MONTHLY  = os.environ.get("STRIPE_PRICE_MONTHLY",  "price_1UkpNsLqbDDXxFmBShLfUKuL")  # $10/mo
 STRIPE_PRICE_YEARLY   = os.environ.get("STRIPE_PRICE_YEARLY",   "price_1UCA5ALqbDDXxFmBIUSuRQax")  # $79/yr
 STRIPE_PRICE_LIFETIME = os.environ.get("STRIPE_PRICE_LIFETIME", "price_1UCA5ALqbDDXxFmBldgZch3Y")  # $199 once
 PORT                     = int(os.environ.get("PORT", 8080))

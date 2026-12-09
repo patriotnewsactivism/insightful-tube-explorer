@@ -9,10 +9,12 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
+import { Route as VerifyRouteImport } from './routes/verify'
 import { Route as TimelineRouteImport } from './routes/timeline'
 import { Route as QuotesRouteImport } from './routes/quotes'
 import { Route as PeopleRouteImport } from './routes/people'
 import { Route as KnowledgeRouteImport } from './routes/knowledge'
+import { Route as ExpertWitnessRouteImport } from './routes/expert-witness'
 import { Route as DashboardRouteImport } from './routes/dashboard'
 import { Route as ContradictionsRouteImport } from './routes/contradictions'
 import { Route as ChaptersRouteImport } from './routes/chapters'
@@ -20,6 +22,11 @@ import { Route as AuthRouteImport } from './routes/auth'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AnalysisIdRouteImport } from './routes/analysis.$id'
 
+const VerifyRoute = VerifyRouteImport.update({
+  id: '/verify',
+  path: '/verify',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const TimelineRoute = TimelineRouteImport.update({
   id: '/timeline',
   path: '/timeline',
@@ -38,6 +45,11 @@ const PeopleRoute = PeopleRouteImport.update({
 const KnowledgeRoute = KnowledgeRouteImport.update({
   id: '/knowledge',
   path: '/knowledge',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ExpertWitnessRoute = ExpertWitnessRouteImport.update({
+  id: '/expert-witness',
+  path: '/expert-witness',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardRoute = DashboardRouteImport.update({
@@ -77,10 +89,12 @@ export interface FileRoutesByFullPath {
   '/chapters': typeof ChaptersRoute
   '/contradictions': typeof ContradictionsRoute
   '/dashboard': typeof DashboardRoute
+  '/expert-witness': typeof ExpertWitnessRoute
   '/knowledge': typeof KnowledgeRoute
   '/people': typeof PeopleRoute
   '/quotes': typeof QuotesRoute
   '/timeline': typeof TimelineRoute
+  '/verify': typeof VerifyRoute
   '/analysis/$id': typeof AnalysisIdRoute
 }
 export interface FileRoutesByTo {
@@ -89,10 +103,12 @@ export interface FileRoutesByTo {
   '/chapters': typeof ChaptersRoute
   '/contradictions': typeof ContradictionsRoute
   '/dashboard': typeof DashboardRoute
+  '/expert-witness': typeof ExpertWitnessRoute
   '/knowledge': typeof KnowledgeRoute
   '/people': typeof PeopleRoute
   '/quotes': typeof QuotesRoute
   '/timeline': typeof TimelineRoute
+  '/verify': typeof VerifyRoute
   '/analysis/$id': typeof AnalysisIdRoute
 }
 export interface FileRoutesById {
@@ -102,10 +118,12 @@ export interface FileRoutesById {
   '/chapters': typeof ChaptersRoute
   '/contradictions': typeof ContradictionsRoute
   '/dashboard': typeof DashboardRoute
+  '/expert-witness': typeof ExpertWitnessRoute
   '/knowledge': typeof KnowledgeRoute
   '/people': typeof PeopleRoute
   '/quotes': typeof QuotesRoute
   '/timeline': typeof TimelineRoute
+  '/verify': typeof VerifyRoute
   '/analysis/$id': typeof AnalysisIdRoute
 }
 export interface FileRouteTypes {
@@ -116,10 +134,12 @@ export interface FileRouteTypes {
     | '/chapters'
     | '/contradictions'
     | '/dashboard'
+    | '/expert-witness'
     | '/knowledge'
     | '/people'
     | '/quotes'
     | '/timeline'
+    | '/verify'
     | '/analysis/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -128,10 +148,12 @@ export interface FileRouteTypes {
     | '/chapters'
     | '/contradictions'
     | '/dashboard'
+    | '/expert-witness'
     | '/knowledge'
     | '/people'
     | '/quotes'
     | '/timeline'
+    | '/verify'
     | '/analysis/$id'
   id:
     | '__root__'
@@ -140,10 +162,12 @@ export interface FileRouteTypes {
     | '/chapters'
     | '/contradictions'
     | '/dashboard'
+    | '/expert-witness'
     | '/knowledge'
     | '/people'
     | '/quotes'
     | '/timeline'
+    | '/verify'
     | '/analysis/$id'
   fileRoutesById: FileRoutesById
 }
@@ -153,15 +177,24 @@ export interface RootRouteChildren {
   ChaptersRoute: typeof ChaptersRoute
   ContradictionsRoute: typeof ContradictionsRoute
   DashboardRoute: typeof DashboardRoute
+  ExpertWitnessRoute: typeof ExpertWitnessRoute
   KnowledgeRoute: typeof KnowledgeRoute
   PeopleRoute: typeof PeopleRoute
   QuotesRoute: typeof QuotesRoute
   TimelineRoute: typeof TimelineRoute
+  VerifyRoute: typeof VerifyRoute
   AnalysisIdRoute: typeof AnalysisIdRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/verify': {
+      id: '/verify'
+      path: '/verify'
+      fullPath: '/verify'
+      preLoaderRoute: typeof VerifyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/timeline': {
       id: '/timeline'
       path: '/timeline'
@@ -188,6 +221,13 @@ declare module '@tanstack/react-router' {
       path: '/knowledge'
       fullPath: '/knowledge'
       preLoaderRoute: typeof KnowledgeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/expert-witness': {
+      id: '/expert-witness'
+      path: '/expert-witness'
+      fullPath: '/expert-witness'
+      preLoaderRoute: typeof ExpertWitnessRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard': {
@@ -241,10 +281,12 @@ const rootRouteChildren: RootRouteChildren = {
   ChaptersRoute: ChaptersRoute,
   ContradictionsRoute: ContradictionsRoute,
   DashboardRoute: DashboardRoute,
+  ExpertWitnessRoute: ExpertWitnessRoute,
   KnowledgeRoute: KnowledgeRoute,
   PeopleRoute: PeopleRoute,
   QuotesRoute: QuotesRoute,
   TimelineRoute: TimelineRoute,
+  VerifyRoute: VerifyRoute,
   AnalysisIdRoute: AnalysisIdRoute,
 }
 export const routeTree = rootRouteImport
