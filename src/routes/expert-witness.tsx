@@ -5,8 +5,9 @@
  * body-cam footage, deposition videos, and interview recordings.
  */
 
-import { useState } from "react";
-import { createFileRoute } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { useAuth } from "@/hooks/useAuth";
 import { SiteHeader } from "@/components/SiteHeader";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -24,7 +25,7 @@ import {
   Printer,
 } from "lucide-react";
 
-import { WORKER_URL } from "@/lib/worker";
+import { WORKER_URL, workerAuthHeaders } from "@/lib/worker";
 
 export const Route = createFileRoute("/expert-witness")({
   component: ExpertWitnessReport,
@@ -70,10 +71,16 @@ interface ReportData {
 }
 
 function ExpertWitnessReport() {
+  const { user, loading: authLoading } = useAuth();
+  const navigate = useNavigate();
   const [analysisId, setAnalysisId] = useState("");
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<ReportData | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!authLoading && !user) navigate({ to: "/auth" });
+  }, [user, authLoading, navigate]);
 
   const generateReport = async () => {
     if (!analysisId.trim()) return;
@@ -82,6 +89,12 @@ function ExpertWitnessReport() {
     setReport(null);
 
     try {
+      const authHeaders = await workerAuthHeaders();
+      if (!authHeaders.Authorization) {
+        setError("Sign in to generate an expert witness report.");
+        return;
+      }
+
       // Fetch verification, custody chain, and analysis data in parallel
       const [verifyRes, custodyRes, analysisRes] = await Promise.all([
         fetch(`${WORKER_URL}/verify-hash`, {
@@ -94,13 +107,23 @@ function ExpertWitnessReport() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ analysis_id: analysisId }),
         }),
-        fetch(`${WORKER_URL}/analysis?id=${analysisId}`),
+        fetch(`${WORKER_URL}/analysis?id=${encodeURIComponent(analysisId.trim())}`, {
+          headers: authHeaders,
+        }),
       ]);
 
       const verification = await verifyRes.json();
       const custody = await custodyRes.json();
       const analysis = await analysisRes.json();
 
+      if (analysisRes.status === 401) {
+        setError("Sign in to generate an expert witness report.");
+        return;
+      }
+      if (analysisRes.status === 403) {
+        setError("You do not have access to this analysis.");
+        return;
+      }
       if (analysis.error) {
         setError(analysis.error);
         return;

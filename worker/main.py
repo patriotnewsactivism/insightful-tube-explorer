@@ -20,6 +20,8 @@ v17: Cleanup — dead providers (Qwen, Poolside) removed; chain is now Mistral �
      (monthly/yearly/lifetime plans), admin /status diagnostics.
 v18: Docker/Contabo production — ThreadingHTTPServer, /health, configurable CORS,
      graceful SIGTERM shutdown, GET /analysis for expert-witness reports.
+v19: Authenticate GET /analysis, drain in-flight jobs on shutdown, ignore
+     placeholder Stripe price IDs.
 """
 
 import os, json, time, hmac, hashlib, base64, tempfile, subprocess, re, uuid, io, html as html_mod, threading, signal
@@ -78,10 +80,34 @@ DEEPGRAM_API_KEY         = os.environ.get("DEEPGRAM_API_KEY", "")
 # ── Stripe monetization (monthly / yearly / lifetime) ────────────────────────
 STRIPE_SECRET_KEY    = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
-STRIPE_PRICE_MONTHLY  = os.environ.get("STRIPE_PRICE_MONTHLY",  "price_1UkpNsLqbDDXxFmBShLfUKuL")  # $10/mo
-STRIPE_PRICE_YEARLY   = os.environ.get("STRIPE_PRICE_YEARLY",   "price_1UCA5ALqbDDXxFmBIUSuRQax")  # $79/yr
-STRIPE_PRICE_LIFETIME = os.environ.get("STRIPE_PRICE_LIFETIME", "price_1UCA5ALqbDDXxFmBldgZch3Y")  # $199 once
+_DEFAULT_STRIPE_PRICE_MONTHLY  = "price_1UkpNsLqbDDXxFmBShLfUKuL"  # $10/mo
+_DEFAULT_STRIPE_PRICE_YEARLY   = "price_1UCA5ALqbDDXxFmBIUSuRQax"  # $79/yr
+_DEFAULT_STRIPE_PRICE_LIFETIME = "price_1UCA5ALqbDDXxFmBldgZch3Y"  # $199 once
+_STRIPE_PRICE_PLACEHOLDERS = {
+    "", "price_...", "price_xxx", "price_your_id", "changeme", "your-price-id",
+}
+
+def resolve_stripe_price(env_name, default):
+    """Use a real Stripe price ID, or the built-in default for empty/placeholder values."""
+    raw = (os.environ.get(env_name) or "").strip()
+    if not raw:
+        return default
+    lowered = raw.lower()
+    if lowered in _STRIPE_PRICE_PLACEHOLDERS or raw.endswith("...") or "..." in raw:
+        print(f"[stripe] ignoring placeholder {env_name}={raw!r}; using default {default}")
+        return default
+    if not raw.startswith("price_") or len(raw) < 12:
+        print(f"[stripe] ignoring invalid {env_name}={raw!r}; using default {default}")
+        return default
+    return raw
+
+STRIPE_PRICE_MONTHLY  = resolve_stripe_price("STRIPE_PRICE_MONTHLY",  _DEFAULT_STRIPE_PRICE_MONTHLY)
+STRIPE_PRICE_YEARLY   = resolve_stripe_price("STRIPE_PRICE_YEARLY",   _DEFAULT_STRIPE_PRICE_YEARLY)
+STRIPE_PRICE_LIFETIME = resolve_stripe_price("STRIPE_PRICE_LIFETIME", _DEFAULT_STRIPE_PRICE_LIFETIME)
 PORT                     = int(os.environ.get("PORT", 8080))
+# Match docker-compose.yml stop_grace_period (30s), leaving a few seconds to
+# mark interrupted jobs before Docker SIGKILLs the container.
+SHUTDOWN_GRACE_SECONDS   = int(os.environ.get("SHUTDOWN_GRACE_SECONDS", "25"))
 # Browser origins allowed to call the worker. Production default is the TubeScribe site.
 # Local Vite dev/preview origins stay allowed so `npm run dev` keeps working.
 _DEFAULT_CORS_ORIGIN = "https://tubescribe.donmatthews.live"
@@ -143,7 +169,103 @@ def sb_insert(table, rows):
     except HTTPError as e:
         print(f"[sb_insert] {e.status}: {e.read()}")
 
-WORKER_VERSION = "v18"
+WORKER_VERSION = "v19"
+
+# ── Auth: verify a Supabase user JWT ─────────────────────────────────────────
+def bearer_token(header):
+    value = (header or "").strip()
+    if value.lower().startswith("bearer "):
+        return value[7:].strip()
+    return value
+
+def authenticate_user(auth_header):
+    """Return the Supabase user for a valid access token, else None."""
+    token = bearer_token(auth_header)
+    if not token or token == SUPABASE_SERVICE_ROLE:
+        return None
+    req = Request(
+        f"{SUPABASE_URL.rstrip('/')}/auth/v1/user",
+        headers={
+            "apikey": SUPABASE_SERVICE_ROLE,
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        user = json.loads(urlopen(req, timeout=10).read() or b"{}")
+    except HTTPError as e:
+        print(f"[auth] user lookup failed: {e.status}")
+        return None
+    except Exception as e:
+        print(f"[auth] user lookup failed: {e}")
+        return None
+    if isinstance(user, dict) and user.get("id"):
+        return user
+    return None
+
+# ── In-flight job tracking / graceful shutdown ───────────────────────────────
+_shutdown = threading.Event()
+_jobs_lock = threading.Lock()
+_inflight_jobs = {}  # token -> {"analysis_id", "kind", "thread"}
+_IN_FLIGHT_STATUSES = ("extracting", "transcribing", "processing")
+
+def accepting_jobs():
+    return not _shutdown.is_set()
+
+def start_tracked_job(kind, analysis_id, target, args=()):
+    """Start a daemon job unless the worker is shutting down. Returns False if refused."""
+    if _shutdown.is_set():
+        return False
+    token = uuid.uuid4().hex
+
+    def _run():
+        try:
+            target(*args)
+        finally:
+            with _jobs_lock:
+                _inflight_jobs.pop(token, None)
+
+    thread = threading.Thread(target=_run, daemon=True, name=f"{kind}:{analysis_id or token[:8]}")
+    with _jobs_lock:
+        if _shutdown.is_set():
+            return False
+        _inflight_jobs[token] = {"analysis_id": analysis_id, "kind": kind, "thread": thread}
+    thread.start()
+    return True
+
+def drain_inflight_jobs(timeout):
+    deadline = time.time() + max(0, timeout)
+    while time.time() < deadline:
+        with _jobs_lock:
+            threads = [job["thread"] for job in _inflight_jobs.values()]
+        alive = [t for t in threads if t.is_alive()]
+        if not alive:
+            return True
+        remaining = deadline - time.time()
+        for thread in alive:
+            thread.join(timeout=max(0.05, min(0.5, remaining)))
+    with _jobs_lock:
+        return not any(job["thread"].is_alive() for job in _inflight_jobs.values())
+
+def mark_interrupted_jobs():
+    """Reset unfinished analyses so a restart does not leave them stuck in processing."""
+    with _jobs_lock:
+        jobs = list(_inflight_jobs.values())
+    seen = set()
+    for job in jobs:
+        analysis_id = job.get("analysis_id")
+        if not analysis_id or analysis_id in seen:
+            continue
+        seen.add(analysis_id)
+        rows = sb_get("analyses", {"id": analysis_id}, "id,status")
+        if not rows:
+            continue
+        status = rows[0].get("status")
+        if status in _IN_FLIGHT_STATUSES:
+            print(f"[worker] shutdown: resetting {analysis_id} from {status} to pending")
+            sb_patch("analyses", {"id": analysis_id}, {
+                "status": "pending",
+                "error_message": "Interrupted by worker restart; queued for retry",
+            })
 
 # ── Legal Precision: Plain-Text Sanitizer ────────────────────────────────────
 
@@ -2009,7 +2131,7 @@ def run_pipeline(record):
                 "enrichments": ["facts", "entities", "legal_entities", "quotes", "timeline", "contradictions"],
             }, user_id=user_id)
             print(f"[worker] Post-pipeline enrichment complete for {analysis_id}")
-        _th.Thread(target=_post_pipeline, daemon=True).start()
+        start_tracked_job("enrichment", analysis_id, _post_pipeline)
 
         total = time.time() - t_start
         print(f"[worker] ✅ Complete in {total:.1f}s ({used_source}) for {analysis_id}")
@@ -2577,28 +2699,40 @@ def _format_ts(seconds):
     return f"{total // 60}:{total % 60:02d}"
 
 
-def handle_analysis_lookup(analysis_id):
-    """Public lookup used by the expert-witness report page."""
+def handle_analysis_lookup(analysis_id, user_id):
+    """Authenticated lookup used by the expert-witness report page."""
     if not analysis_id:
         return {"error": "id required"}
+    if not user_id:
+        return {"error": "unauthorized"}
     rows = sb_get(
         "analyses",
         {"id": analysis_id},
-        "id,title,youtube_url,evidence_hash,preserved_raw_hash,captured_at,created_at,status",
+        "id,user_id,title,youtube_url,evidence_hash,preserved_raw_hash,captured_at,created_at,status",
     )
     if not rows:
         return {"error": "analysis not found"}
     a = rows[0]
-    quotes = sb_get("quotes", {"analysis_id": analysis_id}, "speaker,quote_text,context,timestamp_seconds,significance")
+    if a.get("user_id") != user_id:
+        return {"error": "forbidden"}
+    quotes = sb_get(
+        "quotes",
+        {"analysis_id": analysis_id, "user_id": user_id},
+        "speaker,quote_text,context,timestamp_seconds,significance",
+    )
     contradictions = []
     try:
         contradictions = _sb_rest(
             "contradictions?or=(claim_a_analysis_id.eq.{0},claim_b_analysis_id.eq.{0})"
-            "&select=claim_a,claim_b,explanation,severity".format(analysis_id)
+            "&user_id=eq.{1}&select=claim_a,claim_b,explanation,severity".format(analysis_id, user_id)
         ) or []
     except Exception as e:
         print(f"[analysis] contradictions lookup failed: {e}")
-    timeline = sb_get("timeline_events", {"analysis_id": analysis_id}, "event_date,event_description,source_context")
+    timeline = sb_get(
+        "timeline_events",
+        {"analysis_id": analysis_id, "user_id": user_id},
+        "event_date,event_description,source_context",
+    )
     return {
         "id": a.get("id"),
         "title": a.get("title"),
@@ -2771,18 +2905,25 @@ def handle_status(bearer):
 # ── Pending-analysis poller (webhook-free trigger) ──────────────────────────
 def pending_poller(interval=20):
     print(f"[poller] watching for pending analyses every {interval}s")
-    while True:
+    while not _shutdown.is_set():
         try:
+            if _shutdown.is_set():
+                break
             rows = _sb_rest("analyses?status=eq.pending&order=created_at.asc&limit=3&select=*")
             for record in rows or []:
+                if _shutdown.is_set():
+                    break
                 claimed = _sb_rest(f"analyses?id=eq.{record['id']}&status=eq.pending", method="PATCH",
                                    data={"status": "processing"}, prefer="return=representation")
                 if claimed:
                     print(f"[poller] claimed {record['id']} — starting pipeline")
-                    threading.Thread(target=run_pipeline, args=(record,), daemon=True).start()
+                    if not start_tracked_job("pipeline", record["id"], run_pipeline, (record,)):
+                        print(f"[poller] shutdown in progress — releasing {record['id']}")
+                        sb_patch("analyses", {"id": record["id"]}, {"status": "pending"})
         except Exception as e:
             print(f"[poller] error: {str(e)[:150]}")
-        time.sleep(interval)
+        _shutdown.wait(interval)
+    print("[poller] stopped")
 
 class Handler(BaseHTTPRequestHandler):
     def _request_path(self):
@@ -2808,10 +2949,22 @@ class Handler(BaseHTTPRequestHandler):
             self._write_health()
             return
         if path == "/analysis":
+            user = authenticate_user(self.headers.get("Authorization", ""))
+            if not user:
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self._cors_headers()
+                self.end_headers()
+                self.wfile.write(b'{"error":"unauthorized"}')
+                return
             analysis_id = (query.get("id") or [""])[0]
-            result = handle_analysis_lookup(analysis_id)
+            result = handle_analysis_lookup(analysis_id, user.get("id"))
             if result.get("error") == "id required":
                 code = 400
+            elif result.get("error") == "unauthorized":
+                code = 401
+            elif result.get("error") == "forbidden":
+                code = 403
             elif result.get("error"):
                 code = 404
             else:
@@ -3010,11 +3163,16 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── Reprocess insights endpoint ──
         if path == "/reprocess-insights":
-            import threading
             def _reprocess():
                 result = handle_reprocess_insights(payload)
                 print(f"[reprocess] Result: {json.dumps(result)[:200]}")
-            threading.Thread(target=_reprocess, daemon=True).start()
+            if not start_tracked_job("reprocess", payload.get("analysis_id"), _reprocess):
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self._cors_headers()
+                self.end_headers()
+                self.wfile.write(b'{"error":"worker shutting down"}')
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self._cors_headers()
@@ -3074,8 +3232,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"ok":true,"skipped":true}')
             return
 
-        import threading
-        threading.Thread(target=run_pipeline, args=(record,), daemon=True).start()
+        if not start_tracked_job("pipeline", record.get("id"), run_pipeline, (record,)):
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self._cors_headers()
+            self.end_headers()
+            self.wfile.write(b'{"error":"worker shutting down"}')
+            return
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -3245,18 +3408,33 @@ if __name__ == "__main__":
     print(f"[worker] AI chain: {ai_chain}")
     print(f"[worker] Listening on port {PORT}")
     print(f"[worker] CORS origins: {', '.join(ALLOWED_ORIGINS)}")
-    threading.Thread(target=pending_poller, daemon=True).start()
+    threading.Thread(target=pending_poller, daemon=True, name="pending-poller").start()
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     httpd.daemon_threads = True
 
-    def _shutdown(signum, _frame):
-        print(f"[worker] signal {signum} — shutting down")
-        threading.Thread(target=httpd.shutdown, daemon=True).start()
+    def _handle_shutdown(signum, _frame):
+        if _shutdown.is_set():
+            return
+        print(f"[worker] signal {signum} — shutting down", flush=True)
+        _shutdown.set()
 
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
+        def _drain_and_stop():
+            drained = drain_inflight_jobs(SHUTDOWN_GRACE_SECONDS)
+            if not drained:
+                print(f"[worker] drain timed out after {SHUTDOWN_GRACE_SECONDS}s — marking interrupted jobs", flush=True)
+                mark_interrupted_jobs()
+            else:
+                print("[worker] in-flight jobs drained", flush=True)
+            httpd.shutdown()
+
+        threading.Thread(target=_drain_and_stop, daemon=True, name="shutdown").start()
+
+    signal.signal(signal.SIGTERM, _handle_shutdown)
+    signal.signal(signal.SIGINT, _handle_shutdown)
     try:
         httpd.serve_forever()
     finally:
+        _shutdown.set()
         httpd.server_close()
-        print("[worker] stopped")
+        print("[worker] stopped", flush=True)
+        os._exit(0)
