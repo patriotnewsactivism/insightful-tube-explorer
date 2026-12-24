@@ -24,9 +24,7 @@ import {
   Printer,
 } from "lucide-react";
 
-const WORKER_URL =
-  import.meta.env.VITE_WORKER_URL ||
-  "https://tubescribe-backend-production.up.railway.app";
+import { WORKER_URL } from "@/lib/worker";
 
 export const Route = createFileRoute("/expert-witness")({
   component: ExpertWitnessReport,

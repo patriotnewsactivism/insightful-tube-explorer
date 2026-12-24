@@ -7,10 +7,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-
-const WORKER_URL =
-  import.meta.env.VITE_WORKER_URL ||
-  "https://tubescribe-backend-production.up.railway.app";
+import { WORKER_URL } from "@/lib/worker";
 
 type EvidenceBadgeProps = {
   analysisId: string;

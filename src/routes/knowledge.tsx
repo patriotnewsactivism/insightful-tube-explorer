@@ -12,8 +12,7 @@ import {
   Quote, AlertTriangle, ExternalLink, Landmark, User
 } from "lucide-react";
 import { toast } from "sonner";
-
-const WORKER_URL = import.meta.env.VITE_WORKER_URL || "https://tubescribe-backend-production.up.railway.app";
+import { WORKER_URL } from "@/lib/worker";
 
 export const Route = createFileRoute("/knowledge")({
   component: KnowledgeBase,

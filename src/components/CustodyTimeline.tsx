@@ -1,10 +1,7 @@
 import { useEffect, useState } from "react";
 import { Loader2, FileText, Brain, Sparkles, Download, Shield, RefreshCw, Eye } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-
-const WORKER_URL =
-  import.meta.env.VITE_WORKER_URL ||
-  "https://tubescribe-backend-production.up.railway.app";
+import { WORKER_URL } from "@/lib/worker";
 
 type CustodyEntry = {
   id: string;

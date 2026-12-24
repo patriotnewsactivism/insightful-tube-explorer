@@ -18,14 +18,16 @@ v17: Cleanup — dead providers (Qwen, Poolside) removed; chain is now Mistral �
      Cerebras → OpenRouter (free) → Groq. Added: pending-analysis poller (works
      even with no Supabase webhook), Stripe checkout/confirm/webhook endpoints
      (monthly/yearly/lifetime plans), admin /status diagnostics.
+v18: Docker/Contabo production — ThreadingHTTPServer, /health, configurable CORS,
+     graceful SIGTERM shutdown, GET /analysis for expert-witness reports.
 """
 
-import os, json, time, hmac, hashlib, base64, tempfile, subprocess, re, uuid, io, html as html_mod, threading
+import os, json, time, hmac, hashlib, base64, tempfile, subprocess, re, uuid, io, html as html_mod, threading, signal
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse, parse_qs
 from urllib.request import urlopen, Request, build_opener, HTTPCookieProcessor
 from urllib.error import HTTPError
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookiejar import MozillaCookieJar
 from concurrent.futures import ThreadPoolExecutor
 
@@ -80,6 +82,19 @@ STRIPE_PRICE_MONTHLY  = os.environ.get("STRIPE_PRICE_MONTHLY",  "price_1UkpNsLqb
 STRIPE_PRICE_YEARLY   = os.environ.get("STRIPE_PRICE_YEARLY",   "price_1UCA5ALqbDDXxFmBIUSuRQax")  # $79/yr
 STRIPE_PRICE_LIFETIME = os.environ.get("STRIPE_PRICE_LIFETIME", "price_1UCA5ALqbDDXxFmBldgZch3Y")  # $199 once
 PORT                     = int(os.environ.get("PORT", 8080))
+# Browser origins allowed to call the worker. Production default is the TubeScribe site.
+# Local Vite dev/preview origins stay allowed so `npm run dev` keeps working.
+_DEFAULT_CORS_ORIGIN = "https://tubescribe.donmatthews.live"
+_LOCAL_DEV_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+)
+_env_cors = os.environ.get("CORS_ALLOWED_ORIGINS", _DEFAULT_CORS_ORIGIN)
+ALLOWED_ORIGINS = tuple(dict.fromkeys(
+    [o.strip() for o in _env_cors.split(",") if o.strip()] + list(_LOCAL_DEV_ORIGINS)
+))
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -128,7 +143,7 @@ def sb_insert(table, rows):
     except HTTPError as e:
         print(f"[sb_insert] {e.status}: {e.read()}")
 
-WORKER_VERSION = "v17"
+WORKER_VERSION = "v18"
 
 # ── Legal Precision: Plain-Text Sanitizer ────────────────────────────────────
 
@@ -546,13 +561,16 @@ def handle_custody_log(data):
 
 # ── YouTube helpers ──────────────────────────────────────────────────────────
 def extract_video_id(url):
+    if not url:
+        return None
+    trimmed = url.strip()
+    if re.fullmatch(r'[A-Za-z0-9_-]{11}', trimmed):
+        return trimmed
     patterns = [
-        r'(?:v=|/v/|youtu\.be/)([a-zA-Z0-9_-]{11})',
-        r'(?:embed/)([a-zA-Z0-9_-]{11})',
-        r'^([a-zA-Z0-9_-]{11})$',
+        r'(?:v=|/v/|/shorts/|/live/|/embed/|/e/|youtu\.be/)([A-Za-z0-9_-]{11})',
     ]
     for p in patterns:
-        m = re.search(p, url)
+        m = re.search(p, trimmed)
         if m:
             return m.group(1)
     return None
@@ -1672,8 +1690,8 @@ Look for: names mentioned in conversation, self-references, titles, the video cr
     t0 = time.time()
     # Track which model handled each call
     model_trackers = [[] for _ in prompts]
-    # Run max 2 at a time to stay within Groq free-tier token window (12K tokens)
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    # Run 3 at a time — Cerebras/OpenRouter/Mistral handle higher concurrency than Groq
+    with ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(call_openai, p[0], p[1], token_limits.get(i, 4000), model_trackers[i]) for i, p in enumerate(prompts)]
         results = [f.result() for f in futures]
     elapsed = time.time() - t0
@@ -2549,6 +2567,78 @@ Be helpful, conversational, and accurate. Reference specific parts of the transc
     except Exception as e:
         return {"error": str(e)}
 
+def _format_ts(seconds):
+    if seconds is None:
+        return "N/A"
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        return str(seconds)
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def handle_analysis_lookup(analysis_id):
+    """Public lookup used by the expert-witness report page."""
+    if not analysis_id:
+        return {"error": "id required"}
+    rows = sb_get(
+        "analyses",
+        {"id": analysis_id},
+        "id,title,youtube_url,evidence_hash,preserved_raw_hash,captured_at,created_at,status",
+    )
+    if not rows:
+        return {"error": "analysis not found"}
+    a = rows[0]
+    quotes = sb_get("quotes", {"analysis_id": analysis_id}, "speaker,quote_text,context,timestamp_seconds,significance")
+    contradictions = []
+    try:
+        contradictions = _sb_rest(
+            "contradictions?or=(claim_a_analysis_id.eq.{0},claim_b_analysis_id.eq.{0})"
+            "&select=claim_a,claim_b,explanation,severity".format(analysis_id)
+        ) or []
+    except Exception as e:
+        print(f"[analysis] contradictions lookup failed: {e}")
+    timeline = sb_get("timeline_events", {"analysis_id": analysis_id}, "event_date,event_description,source_context")
+    return {
+        "id": a.get("id"),
+        "title": a.get("title"),
+        "video_title": a.get("title"),
+        "video_url": a.get("youtube_url"),
+        "url": a.get("youtube_url"),
+        "evidence_hash": a.get("evidence_hash"),
+        "raw_hash": a.get("preserved_raw_hash"),
+        "captured_at": a.get("captured_at") or a.get("created_at"),
+        "created_at": a.get("created_at"),
+        "status": a.get("status"),
+        "key_quotes": [
+            {
+                "timestamp": _format_ts(q.get("timestamp_seconds")),
+                "speaker": q.get("speaker") or "Unknown",
+                "text": q.get("quote_text") or "",
+                "significance": q.get("significance") or "",
+                "context": q.get("context") or "",
+            }
+            for q in (quotes or [])
+        ],
+        "contradictions": [
+            {
+                "statement_a": c.get("claim_a") or "",
+                "statement_b": c.get("claim_b") or "",
+                "analysis": c.get("explanation") or "",
+            }
+            for c in contradictions
+        ],
+        "timeline": [
+            {
+                "timestamp": t.get("event_date") or "N/A",
+                "event": t.get("event_description") or "",
+                "speaker": "",
+            }
+            for t in (timeline or [])
+        ],
+    }
+
+
 # ── HTTP Server ───────────────────────────────────────────────────────────────
 
 # ── Stripe: checkout / confirm / webhook ────────────────────────────────────
@@ -2695,8 +2785,15 @@ def pending_poller(interval=20):
         time.sleep(interval)
 
 class Handler(BaseHTTPRequestHandler):
+    def _request_path(self):
+        parsed = urlparse(self.path)
+        return (parsed.path.rstrip("/") or "/"), parse_qs(parsed.query)
+
     def _cors_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = self.headers.get("Origin", "")
+        if origin and origin in ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
@@ -2706,7 +2803,25 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        path = self.path.rstrip("/")
+        path, query = self._request_path()
+        if path in ("/health", "/"):
+            self._write_health()
+            return
+        if path == "/analysis":
+            analysis_id = (query.get("id") or [""])[0]
+            result = handle_analysis_lookup(analysis_id)
+            if result.get("error") == "id required":
+                code = 400
+            elif result.get("error"):
+                code = 404
+            else:
+                code = 200
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self._cors_headers()
+            self.end_headers()
+            self.wfile.write(json.dumps(result).encode())
+            return
         # ── Test AI endpoint ──
         if path == "/test-ai":
             result = {"groq_key_set": bool(GROQ_API_KEY), "groq_key_prefix": GROQ_API_KEY[:8] + "..." if GROQ_API_KEY else "none"}
@@ -2760,8 +2875,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # ── Stripe: verify a completed checkout session ──
         if path == "/stripe/confirm":
-            from urllib.parse import parse_qs, urlparse
-            session_id = (parse_qs(urlparse(self.path).query).get("session_id") or [""])[0]
+            session_id = (query.get("session_id") or [""])[0]
             try:
                 result = handle_stripe_confirm(session_id)
             except Exception as e:
@@ -2785,6 +2899,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.wfile.write(b'{"error":"unauthorized"}')
             return
+        self.send_response(404)
+        self.send_header("Content-Type", "application/json")
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(b'{"error":"not found"}')
+
+    def _write_health(self):
         supadata = f"{len(SUPADATA_KEYS)} keys" if SUPADATA_KEYS else "no"
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -2830,17 +2951,30 @@ class Handler(BaseHTTPRequestHandler):
         }, indent=2).encode())
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length)
-        try:
-            payload = json.loads(body)
-        except Exception:
-            self.send_response(400)
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        body = self.rfile.read(length) if length else b""
+        path, _query = self._request_path()
+
+        # Stripe signs the raw body — do not JSON-decode before verification.
+        if path == "/stripe/webhook":
+            sig = self.headers.get("Stripe-Signature", "")
+            result = handle_stripe_webhook(body, sig)
+            self.send_response(200 if result.get("received") else (400 if "signature" in result.get("error", "") else 503))
+            self.send_header("Content-Type", "application/json")
             self._cors_headers()
             self.end_headers()
+            self.wfile.write(json.dumps(result).encode())
             return
 
-        path = self.path.rstrip("/")
+        try:
+            payload = json.loads(body) if body else {}
+        except Exception:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self._cors_headers()
+            self.end_headers()
+            self.wfile.write(b'{"error":"invalid json"}')
+            return
 
         # ── Chat endpoint ──
         if path == "/chat":
@@ -2850,7 +2984,8 @@ class Handler(BaseHTTPRequestHandler):
             self._cors_headers()
             self.end_headers()
             self.wfile.write(json.dumps(result).encode())
-# ── Stripe: create checkout session ──
+            return
+        # ── Stripe: create checkout session ──
         if path == "/stripe/checkout-session":
             result = handle_stripe_checkout(payload)
             if result.get("error"):
@@ -2863,18 +2998,6 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps(result).encode())
             return
-        # ── Stripe: webhook events (signature-verified) ──
-        if path == "/stripe/webhook":
-            sig = self.headers.get("Stripe-Signature", "")
-            result = handle_stripe_webhook(body, sig)
-            self.send_response(200 if result.get("received") else (400 if "signature" in result.get("error", "") else 503))
-            self.send_header("Content-Type", "application/json")
-            self._cors_headers()
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
-            return
-            return
-
         # ── Search endpoint ──
         if path == "/search":
             result = handle_search(payload)
@@ -3121,5 +3244,19 @@ if __name__ == "__main__":
     print(f"[worker] {WORKER_VERSION} — Supadata: {len(SUPADATA_KEYS)} key(s) | Forensic: enabled")
     print(f"[worker] AI chain: {ai_chain}")
     print(f"[worker] Listening on port {PORT}")
+    print(f"[worker] CORS origins: {', '.join(ALLOWED_ORIGINS)}")
     threading.Thread(target=pending_poller, daemon=True).start()
-    HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    httpd.daemon_threads = True
+
+    def _shutdown(signum, _frame):
+        print(f"[worker] signal {signum} — shutting down")
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        print("[worker] stopped")

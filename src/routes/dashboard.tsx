@@ -6,6 +6,7 @@ import { SiteHeader } from "@/components/SiteHeader";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { extractYouTubeId, fetchYouTubeOEmbed, fetchClientTranscript } from "@/lib/youtube";
+import { WORKER_URL } from "@/lib/worker";
 import { toast } from "sonner";
 import {
   Plus, Loader2, Play, ClipboardPaste, ChevronDown, ChevronUp,
@@ -17,8 +18,6 @@ import { formatDistanceToNow } from "date-fns";
 export const Route = createFileRoute("/dashboard")({
   component: Dashboard,
 });
-
-const WORKER_URL = import.meta.env.VITE_WORKER_URL || "https://tubescribe-backend-production.up.railway.app";
 
 type Analysis = {
   id: string;
