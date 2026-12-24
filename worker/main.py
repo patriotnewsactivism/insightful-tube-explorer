@@ -22,10 +22,12 @@ v18: Docker/Contabo production — ThreadingHTTPServer, /health, configurable CO
      graceful SIGTERM shutdown, GET /analysis for expert-witness reports.
 v19: Authenticate GET /analysis, drain in-flight jobs on shutdown, ignore
      placeholder Stripe price IDs.
+v20: Crash-proof CORS JSON errors for export, authenticate export routes,
+     and ground recording-date inference in upload date + current date.
 """
 
 import os, json, time, hmac, hashlib, base64, tempfile, subprocess, re, uuid, io, html as html_mod, threading, signal
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from urllib.parse import quote, urlencode, urlparse, parse_qs
 from urllib.request import urlopen, Request, build_opener, HTTPCookieProcessor
 from urllib.error import HTTPError
@@ -169,7 +171,7 @@ def sb_insert(table, rows):
     except HTTPError as e:
         print(f"[sb_insert] {e.status}: {e.read()}")
 
-WORKER_VERSION = "v19"
+WORKER_VERSION = "v20"
 
 # ── Auth: verify a Supabase user JWT ─────────────────────────────────────────
 def bearer_token(header):
@@ -269,6 +271,15 @@ def mark_interrupted_jobs():
 
 # ── Legal Precision: Plain-Text Sanitizer ────────────────────────────────────
 
+def as_text(value, default=""):
+    """Coerce DB/AI values to a safe export string. None becomes default."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
 def sanitize_for_legal(text):
     """Remove all markdown formatting for legal document compatibility.
 
@@ -280,7 +291,9 @@ def sanitize_for_legal(text):
     - Preserves paragraph structure and timestamps
     """
     if not text:
-        return text
+        return text if isinstance(text, str) or text is None else str(text)
+    if not isinstance(text, str):
+        text = str(text)
     # Strip markdown headers
     text = re.sub(r'^#{1,6}\s+', '', text, flags=re.MULTILINE)
     # Remove bold markers (**text** or __text__)
@@ -557,7 +570,7 @@ def get_custody_chain(analysis_id):
         return []
 
 
-def handle_forensic_export(data):
+def handle_forensic_export(data, user_id=None):
     """Generate a court-ready forensic evidence package for an analysis."""
     analysis_id = data.get("analysis_id")
     if not analysis_id:
@@ -567,6 +580,8 @@ def handle_forensic_export(data):
     if not rows:
         return {"error": "Analysis not found"}
     a = rows[0]
+    if user_id and a.get("user_id") and a.get("user_id") != user_id:
+        return {"error": "forbidden"}
 
     if not a.get("evidence_hash"):
         return {"error": "No forensic data available — analysis predates forensic system"}
@@ -616,7 +631,7 @@ def handle_forensic_export(data):
     sections.append("  CHAIN OF CUSTODY")
     sections.append("─" * 72)
     for entry in custody:
-        ts = entry.get("created_at", "")[:19].replace("T", " ")
+        ts = as_text(entry.get("created_at"))[:19].replace("T", " ")
         action = entry.get("action", "unknown")
         actor = entry.get("actor", "unknown")
         details = entry.get("details", {})
@@ -636,7 +651,7 @@ def handle_forensic_export(data):
     sections.append("  RAW TRANSCRIPT (UNMODIFIED)")
     sections.append("  The text below is the byte-exact original as captured.")
     sections.append("─" * 72)
-    sections.append(a.get("preserved_raw_transcript", a.get("polished_transcript", "N/A")))
+    sections.append(as_text(a.get("preserved_raw_transcript") or a.get("polished_transcript"), "N/A"))
     sections.append("")
     sections.append("─" * 72)
     sections.append("  AI-ENHANCED TRANSCRIPT (FOR REFERENCE ONLY)")
@@ -644,7 +659,7 @@ def handle_forensic_export(data):
     sections.append("  It is NOT the original evidence. Use the raw transcript above for")
     sections.append("  evidentiary purposes.")
     sections.append("─" * 72)
-    sections.append(a.get("polished_transcript", "N/A"))
+    sections.append(as_text(a.get("polished_transcript"), "N/A"))
     sections.append("")
     sections.append("═" * 72)
     sections.append("  VERIFICATION INSTRUCTIONS")
@@ -658,8 +673,8 @@ def handle_forensic_export(data):
     sections.append("═" * 72)
 
     return {
-        "text": "\n".join(sections),
-        "title": f"Forensic Evidence - {a.get('title', 'export')}",
+        "text": "\n".join(as_text(s) for s in sections),
+        "title": f"Forensic Evidence - {as_text(a.get('title'), 'export')}",
         "verification": verification,
         "custody_chain": custody,
     }
@@ -696,6 +711,344 @@ def extract_video_id(url):
         if m:
             return m.group(1)
     return None
+
+
+# ── Video date metadata + recording-date inference ──────────────────────────
+_MONTH_NAMES = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+
+
+def parse_iso_date(value):
+    """Parse a date/datetime-ish value into a datetime.date, or None."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{8}", text):
+        try:
+            return datetime.strptime(text, "%Y%m%d").date()
+        except ValueError:
+            return None
+    iso = text.replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(iso).date()
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m", "%B %d, %Y", "%b %d, %Y", "%B %Y", "%b %Y"):
+        try:
+            parsed = datetime.strptime(text[:32], fmt)
+            return parsed.date()
+        except ValueError:
+            continue
+    m = re.search(r"(20\d{2}|19\d{2})-(\d{2})-(\d{2})", text)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    return None
+
+
+def years_in_text(text):
+    return [int(y) for y in re.findall(r"\b((?:19|20)\d{2})\b", text or "")]
+
+
+def extract_date_bounds(text):
+    """Return (earliest, latest) dates mentioned in a free-text date range."""
+    if not text:
+        return None, None
+    found = []
+    lowered = text.lower()
+    for m in re.finditer(
+        r"\b(january|february|march|april|may|june|july|august|september|october|november|december|"
+        r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+((?:19|20)\d{2})\b",
+        lowered,
+    ):
+        month = _MONTH_NAMES[m.group(1)]
+        try:
+            found.append(date(int(m.group(3)), month, int(m.group(2))))
+        except ValueError:
+            pass
+    for m in re.finditer(
+        r"\b(january|february|march|april|may|june|july|august|september|october|november|december|"
+        r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?\s+((?:19|20)\d{2})\b",
+        lowered,
+    ):
+        month = _MONTH_NAMES[m.group(1)]
+        found.append(date(int(m.group(2)), month, 1))
+    for m in re.finditer(r"\b((?:19|20)\d{2})-(\d{2})(?:-(\d{2}))?\b", text):
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3) or 1)
+        try:
+            found.append(date(year, month, day))
+        except ValueError:
+            pass
+    if found:
+        return min(found), max(found)
+    years = years_in_text(text)
+    if not years:
+        return None, None
+    return date(min(years), 1, 1), date(max(years), 12, 31)
+
+
+def format_upload_fallback(published_at):
+    parsed = parse_iso_date(published_at)
+    if not parsed:
+        return "Unknown"
+    return f"On or shortly before {parsed.strftime('%B')} {parsed.day}, {parsed.year}"
+
+
+def current_utc_date(now=None):
+    if isinstance(now, datetime):
+        return now.astimezone(timezone.utc).date() if now.tzinfo else now.date()
+    if isinstance(now, date):
+        return now
+    return datetime.now(timezone.utc).date()
+
+
+def build_date_estimation_prompt(research_ctx, published_at=None, now=None):
+    today = current_utc_date(now).isoformat()
+    published = parse_iso_date(published_at)
+    published_line = (
+        f"This YouTube video was uploaded/published on {published.isoformat()}. "
+        "The recording date cannot be after that upload date. For a typical upload, "
+        "recording is usually on or shortly before the upload date unless the transcript "
+        "clearly describes older archival footage."
+        if published else
+        "The YouTube upload date is unknown. Do not invent an upload date."
+    )
+    return (
+        f"{research_ctx}\n\n"
+        f"Today's date is {today}. {published_line} "
+        "Do not assume the current year is 2023 or 2024, and do not treat a model knowledge "
+        "cutoff as today's date. Use the title, description, transcript, today's date, and the "
+        "upload date together. If the video discusses events from the upload year, do not place "
+        "the recording years earlier unless the transcript explicitly says it was recorded then. "
+        "Analyze clues about when this content was produced or recorded (not merely when events "
+        "discussed in the video happened). Return ONLY valid JSON (no markdown): "
+        '{"likely_production_date":"<date range>","reasoning":"<brief>"}'
+    )
+
+
+def reconcile_production_date(likely_date, reasoning, published_at=None, now=None,
+                              title="", description="", transcript=""):
+    """Correct stale or impossible recording-date guesses using metadata."""
+    today = current_utc_date(now)
+    published = parse_iso_date(published_at)
+    likely_date = (likely_date or "").strip()
+    reasoning = (reasoning or "").strip()
+    evidence = f"{title or ''}\n{description or ''}\n{(transcript or '')[:12000]}"
+    evidence_years = set(years_in_text(evidence))
+    inferred_start, inferred_end = extract_date_bounds(likely_date)
+    unknown = (not likely_date) or likely_date.lower() in {"unknown", "n/a", "none"}
+
+    explicit_recording = False
+    if inferred_end:
+        explicit_recording = bool(re.search(
+            rf"(recorded|filmed|shot|taped)\b.{{0,48}}\b{inferred_end.year}\b|"
+            rf"\b{inferred_end.year}\b.{{0,48}}\b(recorded|filmed|shot|taped)\b",
+            evidence,
+            flags=re.IGNORECASE,
+        ))
+
+    stale = unknown
+    reasons = []
+    if published and inferred_end and inferred_end > published + timedelta(days=2):
+        stale = True
+        reasons.append(
+            f"inferred recording date {inferred_end.isoformat()} is after the YouTube upload date {published.isoformat()}"
+        )
+    if published and inferred_end and inferred_end < published - timedelta(days=400) and not explicit_recording:
+        stale = True
+        reasons.append(
+            f"inferred recording range ends {inferred_end.isoformat()}, more than a year before the upload date {published.isoformat()}"
+        )
+    if published and inferred_end and inferred_end.year <= 2024 and published.year >= 2025 and not explicit_recording:
+        stale = True
+        reasons.append(
+            f"inferred range stays in {inferred_end.year} even though the video was uploaded in {published.year}"
+        )
+    if published and evidence_years and inferred_end and max(evidence_years) >= published.year and inferred_end.year < published.year - 1 and not explicit_recording:
+        stale = True
+        reasons.append(
+            "title/description/transcript mention the upload year or later, so an earlier recording range is unreliable"
+        )
+    if inferred_end and inferred_end > today + timedelta(days=2):
+        stale = True
+        reasons.append(f"inferred recording date {inferred_end.isoformat()} is after today ({today.isoformat()})")
+
+    if stale:
+        if published:
+            fallback = format_upload_fallback(published)
+            note = (
+                f"YouTube upload date is {published.isoformat()}. Today's date is {today.isoformat()}. "
+                + (" ".join(reasons) + ". " if reasons else "")
+                + (f"Model guess was '{likely_date}'. " if likely_date and not unknown else "")
+                + "Using the upload date as the recording upper bound."
+            )
+            return fallback, note.strip()
+        fallback = f"On or before {today.strftime('%B')} {today.year}"
+        note = (
+            f"Today's date is {today.isoformat()}. Upload date was unavailable. "
+            + (f"Model guess was '{likely_date}'. " if likely_date and not unknown else "")
+            + "Avoiding a stale default year."
+        )
+        return fallback, note.strip()
+
+    if not reasoning and published:
+        reasoning = f"YouTube upload date is {published.isoformat()}."
+    return likely_date, reasoning
+
+
+def parse_youtube_watch_metadata(html):
+    """Extract title/description/upload date from a YouTube watch page."""
+    html = html or ""
+    out = {}
+    for key in ("uploadDate", "publishDate"):
+        m = re.search(rf'"{key}"\s*:\s*"([^"]+)"', html)
+        if m:
+            out["published_at"] = m.group(1)
+            break
+    if "published_at" not in out:
+        m = re.search(r'itemprop="(?:uploadDate|datePublished)"\s+content="([^"]+)"', html)
+        if m:
+            out["published_at"] = m.group(1)
+    m = re.search(r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"', html)
+    if m:
+        try:
+            out["description"] = json.loads(f'"{m.group(1)}"')
+        except Exception:
+            out["description"] = m.group(1)
+    m = re.search(r'"title"\s*:\s*"((?:\\.|[^"\\])*)"', html)
+    if m and "title" not in out:
+        try:
+            out["title"] = json.loads(f'"{m.group(1)}"')
+        except Exception:
+            out["title"] = m.group(1)
+    m = re.search(r'"ownerChannelName"\s*:\s*"((?:\\.|[^"\\])*)"', html)
+    if m:
+        try:
+            out["channel"] = json.loads(f'"{m.group(1)}"')
+        except Exception:
+            out["channel"] = m.group(1)
+    return out
+
+
+def _metadata_from_mapping(data):
+    if not isinstance(data, dict):
+        return {}
+    published = (
+        data.get("uploadDate") or data.get("createdAt") or data.get("published_at")
+        or data.get("publishedAt") or data.get("upload_date") or data.get("release_timestamp")
+        or data.get("timestamp")
+    )
+    if isinstance(published, (int, float)) and published > 10_000:
+        try:
+            published = datetime.fromtimestamp(published, tz=timezone.utc).isoformat()
+        except Exception:
+            published = None
+    channel = data.get("channel")
+    if isinstance(channel, dict):
+        channel = channel.get("name") or channel.get("title")
+    author = data.get("author")
+    if not channel and isinstance(author, dict):
+        channel = author.get("displayName") or author.get("username")
+    return {
+        "title": data.get("title") or "",
+        "description": data.get("description") or data.get("shortDescription") or "",
+        "published_at": published or "",
+        "channel": channel or data.get("uploader") or data.get("channel_name") or "",
+    }
+
+
+def fetch_youtube_video_metadata(video_id):
+    """Best-effort YouTube metadata: Supadata, yt-dlp, then the watch page."""
+    if not video_id:
+        return {}
+    merged = {"title": "", "description": "", "published_at": "", "channel": ""}
+
+    def _merge(piece):
+        for key, value in (piece or {}).items():
+            if value and not merged.get(key):
+                merged[key] = value
+
+    yt_url = f"https://www.youtube.com/watch?v={video_id}"
+    if SUPADATA_KEYS:
+        try:
+            info = _supadata_curl(f"https://api.supadata.ai/v1/youtube/video?url={quote(yt_url, safe='')}") or {}
+            _merge(_metadata_from_mapping(info))
+        except Exception as e:
+            print(f"[meta] Supadata video info failed: {e}")
+        if not merged.get("published_at"):
+            try:
+                info = _supadata_curl(f"https://api.supadata.ai/v1/metadata?url={quote(yt_url, safe='')}") or {}
+                _merge(_metadata_from_mapping(info))
+            except Exception as e:
+                print(f"[meta] Supadata metadata failed: {e}")
+
+    if not merged.get("published_at") or not merged.get("description"):
+        try:
+            result = subprocess.run(
+                ["yt-dlp", "--skip-download", "--dump-json", "--no-warnings", "--no-playlist", yt_url],
+                capture_output=True, text=True, timeout=45,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                _merge(_metadata_from_mapping(json.loads(result.stdout)))
+        except Exception as e:
+            print(f"[meta] yt-dlp metadata failed: {e}")
+
+    if not merged.get("published_at") or not merged.get("title"):
+        try:
+            req = Request(yt_url, headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"})
+            html = urlopen(req, timeout=15).read().decode("utf-8", "replace")
+            _merge(parse_youtube_watch_metadata(html))
+        except Exception as e:
+            print(f"[meta] watch page metadata failed: {e}")
+
+    parsed = parse_iso_date(merged.get("published_at"))
+    if parsed:
+        merged["published_at"] = parsed.isoformat()
+    return merged
+
+
+def enrich_analysis_metadata(analysis_id, video_id, title="", description="", published_at=None, channel=None):
+    """Fill missing title/description/channel/published_at from YouTube metadata."""
+    stored = {}
+    if analysis_id:
+        rows = sb_get("analyses", {"id": analysis_id}, "title,description,published_at,channel,youtube_id")
+        stored = rows[0] if rows else {}
+    title = title or stored.get("title") or ""
+    description = description or stored.get("description") or ""
+    published_at = published_at or stored.get("published_at")
+    channel = channel or stored.get("channel")
+    video_id = video_id or stored.get("youtube_id")
+    if video_id and (not published_at or not description or not title):
+        meta = fetch_youtube_video_metadata(video_id)
+        title = title or meta.get("title") or ""
+        description = description or meta.get("description") or ""
+        published_at = published_at or meta.get("published_at") or None
+        channel = channel or meta.get("channel") or None
+        patch = {}
+        if title and not stored.get("title"):
+            patch["title"] = title
+        if description and not stored.get("description"):
+            patch["description"] = description
+        if published_at and not stored.get("published_at"):
+            patch["published_at"] = published_at
+        if channel and not stored.get("channel"):
+            patch["channel"] = channel
+        if patch and analysis_id:
+            sb_patch("analyses", {"id": analysis_id}, patch)
+            print(f"[meta] stored {', '.join(patch)} for {analysis_id}")
+    return title, description, published_at, channel
 
 # ── Supadata API (primary transcript source, with key rotation) ─────────────
 
@@ -1740,8 +2093,14 @@ UNANSWERED QUESTIONS
 Be exhaustive. A researcher using these notes should not need to re-watch the video."""
 
 
-def generate_insights(transcript, title, description="", user_id=None, note_length="medium"):
+def generate_insights(transcript, title, description="", user_id=None, note_length="medium", published_at=None, now=None):
+    today = current_utc_date(now).isoformat()
     ctx = f'Video title: "{title}"\n\n' if title else ""
+    ctx += f"Today's date: {today}\n"
+    if published_at:
+        parsed_published = parse_iso_date(published_at)
+        ctx += f"YouTube upload/publish date: {(parsed_published.isoformat() if parsed_published else published_at)}\n"
+    ctx += "\n"
     if description:
         ctx += f'Video description: "{description[:500]}"\n\n'
     t = transcript[:60000]
@@ -1774,7 +2133,7 @@ def generate_insights(transcript, title, description="", user_id=None, note_leng
         (_get_notes_prompt(research_ctx, note_length) + plain_text_rule,
          f"{ctx}Transcript:\n{t_medium}"),
         # 4th call: Date estimation (JSON — no plain_text_rule needed)
-        (f'{research_ctx}\n\nAnalyze for clues about when this content was produced. Return ONLY valid JSON (no markdown): {{"likely_production_date":"<date range>","reasoning":"<brief>"}}',
+        (build_date_estimation_prompt(research_ctx, published_at=published_at, now=now),
          f"{ctx}Transcript:\n{t_short}"),
         # 5th call: Speaker-aware polished transcript (plain text)
         (f'''{research_ctx}{plain_text_rule}
@@ -1893,6 +2252,12 @@ Look for: names mentioned in conversation, self-references, titles, the video cr
     except Exception:
         likely_date, date_reasoning = "Unknown", date_raw
 
+    likely_date, date_reasoning = reconcile_production_date(
+        likely_date, date_reasoning,
+        published_at=published_at, now=now,
+        title=title, description=description, transcript=transcript,
+    )
+
     # Parse speaker identification
     speakers_info = []
     try:
@@ -1931,8 +2296,10 @@ MAX_FAST_TRANSCRIBE_SIZE = 200 * 1024 * 1024
 def run_pipeline(record):
     analysis_id = record["id"]
     youtube_url = record["youtube_url"]
-    title = record.get("title")
-    description = record.get("description", "")
+    title = record.get("title") or ""
+    description = record.get("description") or ""
+    published_at = record.get("published_at")
+    channel = record.get("channel")
     user_id = record.get("user_id")
     t_start = time.time()
     print(f"[worker] Starting pipeline for {analysis_id} url={youtube_url}")
@@ -2065,11 +2432,19 @@ def run_pipeline(record):
 
         # ── AI Insights ──
         set_status(analysis_id, "processing")
+        video_id = video_id or extract_video_id(youtube_url) or record.get("youtube_id")
+        title, description, published_at, channel = enrich_analysis_metadata(
+            analysis_id, video_id, title=title, description=description,
+            published_at=published_at, channel=channel,
+        )
         log_custody(analysis_id, "ai_processing_started", {
             "transcript_chars": len(raw_transcript_text),
+            "published_at": published_at,
         }, user_id=user_id)
         # Pass raw_transcript_text to AI for polishing/analysis
-        insights = generate_insights(raw_transcript_text, title, description, user_id=user_id)
+        insights = generate_insights(
+            raw_transcript_text, title, description, user_id=user_id, published_at=published_at
+        )
 
         # Extract non-column fields before saving
         speakers_info = insights.pop("speakers_info", [])
@@ -2125,7 +2500,7 @@ def run_pipeline(record):
         def _post_pipeline():
             _src = (raw_data or {}).get("source", "unknown")
             extract_facts_and_entities(analysis_id, user_id, title, polished, description, source_type=_src)
-            extract_quotes_and_timeline(analysis_id, user_id, title, polished, description)
+            extract_quotes_and_timeline(analysis_id, user_id, title, polished, description, published_at=published_at)
             detect_contradictions(analysis_id, user_id, title, polished)
             log_custody(analysis_id, "enrichment_complete", {
                 "enrichments": ["facts", "entities", "legal_entities", "quotes", "timeline", "contradictions"],
@@ -2344,9 +2719,13 @@ def save_entities(user_id, analysis_id, raw_entities):
 
 
 # ── Quote & Timeline Extraction ───────────────────────────────────────────────
-def extract_quotes_and_timeline(analysis_id, user_id, title, transcript, description=""):
+def extract_quotes_and_timeline(analysis_id, user_id, title, transcript, description="", published_at=None, now=None):
     """Extract notable quotes and timeline events from a completed analysis."""
     ctx = f'Video title: "{title}"\n' if title else ""
+    ctx += f"Today's date: {current_utc_date(now).isoformat()}\n"
+    if published_at:
+        parsed_published = parse_iso_date(published_at)
+        ctx += f"YouTube upload/publish date: {(parsed_published.isoformat() if parsed_published else published_at)}\n"
     if description:
         ctx += f'Description: "{description[:500]}"\n'
     t = transcript[:60000]
@@ -2379,7 +2758,8 @@ Return ONLY valid JSON (no markdown): {{"events": [
   {{"event_date": "YYYY-MM-DD or YYYY-MM or YYYY (best estimate)", "precision": "exact|month|year|estimated", "description": "what happened", "source_context": "the quote or context that mentions this date", "category": "filing|hearing|incident|deadline|arrest|ruling|other", "confidence": "high|medium|low"}}
 ]}}
 
-Use context clues to estimate dates. If the video was likely recorded around a certain date, use that to resolve relative references.''',
+Use context clues to estimate dates. If the video was likely recorded around a certain date, use that to resolve relative references.
+Today's date and the YouTube upload date in the prompt are authoritative. Do not assume the current year is 2023 or 2024.''',
          f"{ctx}Transcript:\n{t}"),
     ]
 
@@ -2937,6 +3317,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
+        self.send_header("Access-Control-Max-Age", "86400")
+
+    def _send_json(self, code, payload):
+        if isinstance(payload, (bytes, bytearray)):
+            body = payload
+        else:
+            body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -2944,6 +3337,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        try:
+            self._do_GET()
+        except Exception as e:
+            print(f"[http] GET {self.path} failed: {e}")
+            try:
+                self._send_json(500, {"error": "internal server error"})
+            except Exception:
+                pass
+
+    def _do_GET(self):
         path, query = self._request_path()
         if path in ("/health", "/"):
             self._write_health()
@@ -3104,6 +3507,16 @@ class Handler(BaseHTTPRequestHandler):
         }, indent=2).encode())
 
     def do_POST(self):
+        try:
+            self._do_POST()
+        except Exception as e:
+            print(f"[http] POST {self.path} failed: {e}")
+            try:
+                self._send_json(500, {"error": "internal server error"})
+            except Exception:
+                pass
+
+    def _do_POST(self):
         length = int(self.headers.get("Content-Length", 0) or 0)
         body = self.rfile.read(length) if length else b""
         path, _query = self._request_path()
@@ -3182,25 +3595,28 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── Export endpoint ──
         if path == "/export":
-            result = handle_export(payload)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self._cors_headers()
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
+            user = authenticate_user(self.headers.get("Authorization", ""))
+            if not user:
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            result = handle_export(payload, user_id=user.get("id"))
+            code = 403 if result.get("error") == "forbidden" else 200
+            self._send_json(code, result)
             return
 
         # ── Forensic export endpoint ──
         if path == "/export-forensic":
-            result = handle_forensic_export(payload)
-            log_custody(payload.get("analysis_id"), "exported", {
-                "format": "forensic_certificate",
-            }, user_id=payload.get("user_id"))
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self._cors_headers()
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
+            user = authenticate_user(self.headers.get("Authorization", ""))
+            if not user:
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            result = handle_forensic_export(payload, user_id=user.get("id"))
+            if result.get("error") != "forbidden":
+                log_custody(payload.get("analysis_id"), "exported", {
+                    "format": "forensic_certificate",
+                }, user_id=user.get("id"))
+            code = 403 if result.get("error") == "forbidden" else 200
+            self._send_json(code, result)
             return
 
         # ── Hash verification endpoint ──
@@ -3258,13 +3674,20 @@ def handle_reprocess_insights(data):
         return {"error": "analysis_id required"}
     log_custody(analysis_id, "reprocessed", {"note_length": note_length}, user_id=data.get("user_id"))
     
-    rows = sb_get("analyses", {"id": analysis_id}, "title,user_id,polished_transcript,expanded_notes,summary")
+    rows = sb_get("analyses", {"id": analysis_id}, "title,user_id,polished_transcript,expanded_notes,summary,description,published_at,youtube_id,youtube_url,channel")
     if not rows:
         return {"error": "analysis not found"}
     
     row = rows[0]
-    title = row.get("title", "")
+    title = row.get("title") or ""
     user_id = row.get("user_id")
+    description = row.get("description") or ""
+    published_at = row.get("published_at")
+    video_id = row.get("youtube_id") or extract_video_id(row.get("youtube_url") or "")
+    title, description, published_at, _channel = enrich_analysis_metadata(
+        analysis_id, video_id, title=title, description=description,
+        published_at=published_at, channel=row.get("channel"),
+    )
     
     # Get transcript from speaker_utterances
     utts = sb_get("speaker_utterances", {"analysis_id": analysis_id}, "text")
@@ -3283,7 +3706,9 @@ def handle_reprocess_insights(data):
     set_status(analysis_id, "processing")
     
     try:
-        insights = generate_insights(transcript, title, user_id=user_id, note_length=note_length)
+        insights = generate_insights(
+            transcript, title, description, user_id=user_id, note_length=note_length, published_at=published_at
+        )
         speakers_info = insights.pop("speakers_info", [])
         ai_model_info = insights.pop("ai_model_info", {})
         ai_provenance = insights.pop("ai_provenance", {})
@@ -3310,7 +3735,7 @@ def handle_reprocess_insights(data):
         fail_analysis(analysis_id, f"Reprocess error: {str(e)}")
         return {"error": str(e)}
 
-def handle_export(data):
+def handle_export(data, user_id=None):
     """Generate a comprehensive export of the analysis."""
     analysis_id = data.get("analysis_id")
     if not analysis_id:
@@ -3319,44 +3744,55 @@ def handle_export(data):
     if not rows:
         return {"error": "Analysis not found"}
     a = rows[0]
-    log_custody(analysis_id, "exported", {"format": "standard"}, user_id=data.get("user_id"))
-    utts = sb_get("speaker_utterances", {"analysis_id": analysis_id}, "text,diarization_label,start_seconds,end_seconds")
+    if user_id and a.get("user_id") and a.get("user_id") != user_id:
+        return {"error": "forbidden"}
+    log_custody(analysis_id, "exported", {"format": "standard"}, user_id=user_id or data.get("user_id"))
+    utts = sb_get("speaker_utterances", {"analysis_id": analysis_id}, "text,diarization_label,start_seconds,end_seconds") or []
 
     speakers_info = []
     raw = a.get("raw_transcript")
     if isinstance(raw, dict):
-        speakers_info = raw.get("speakers_info", [])
+        speakers_info = raw.get("speakers_info") or []
+    if not isinstance(speakers_info, list):
+        speakers_info = []
 
+    title = as_text(a.get("title"), "Untitled Video") or "Untitled Video"
     sections = []
-    sections.append(a.get('title', 'Untitled Video').upper())
-    sections.append("=" * len(a.get('title', 'Untitled Video')))
-    sections.append(f"Channel: {a.get('channel', 'Unknown')}")
-    sections.append(f"URL: {a.get('youtube_url', '')}")
+    sections.append(title.upper())
+    sections.append("=" * len(title))
+    sections.append(f"Channel: {as_text(a.get('channel'), 'Unknown')}")
+    sections.append(f"URL: {as_text(a.get('youtube_url'))}")
+    if a.get("published_at"):
+        sections.append(f"YouTube upload date: {as_text(a.get('published_at'))[:10]}")
     if a.get("likely_production_date"):
-        sections.append(f"Likely Recorded: {a['likely_production_date']}")
+        sections.append(f"Likely Recorded: {as_text(a['likely_production_date'])}")
         if a.get("production_date_reasoning"):
-            sections.append(f"Date Evidence: {a['production_date_reasoning']}")
-    sections.append(f"Analyzed: {a.get('created_at', '')[:10]}")
+            sections.append(f"Date Evidence: {as_text(a['production_date_reasoning'])}")
+    sections.append(f"Analyzed: {as_text(a.get('created_at'))[:10]}")
     sections.append("")
 
     # Summary
     sections.append("SUMMARY")
     sections.append("-" * 40)
-    sections.append(sanitize_for_legal(a.get("summary", "N/A")))
+    sections.append(as_text(sanitize_for_legal(as_text(a.get("summary"), "N/A")), "N/A"))
     sections.append("")
 
     # Sentiment
     sections.append("SENTIMENT ANALYSIS")
     sections.append("-" * 40)
-    sent = a.get("sentiment", {})
+    sent = a.get("sentiment") or {}
     if isinstance(sent, dict):
-        sections.append(f"Overall: {sent.get('overall', 'N/A')}")
+        sections.append(f"Overall: {as_text(sent.get('overall'), 'N/A')}")
         if sent.get("score") is not None:
             sections.append(f"Score: {sent['score']} (-1 to +1)")
         if sent.get("tone"):
-            sections.append(f"Tone: {sent['tone']}")
-        if sent.get("key_emotions"):
-            sections.append(f"Key Emotions: {', '.join(sent['key_emotions'])}")
+            sections.append(f"Tone: {as_text(sent['tone'])}")
+        emotions = sent.get("key_emotions")
+        if emotions:
+            if isinstance(emotions, (list, tuple)):
+                sections.append(f"Key Emotions: {', '.join(as_text(e) for e in emotions)}")
+            else:
+                sections.append(f"Key Emotions: {as_text(emotions)}")
     sections.append("")
 
     # Speakers
@@ -3364,38 +3800,53 @@ def handle_export(data):
         sections.append("IDENTIFIED SPEAKERS")
         sections.append("-" * 40)
         for sp in speakers_info:
-            name = sp.get("likely_name") or sp.get("label", "Unknown")
-            role = sp.get("role", "")
-            pct = sp.get("speaking_percentage", "")
-            sections.append(f"  - {name}: {role} ({pct}% of dialogue)")
+            if not isinstance(sp, dict):
+                sections.append(f"  - {as_text(sp, 'Unknown')}")
+                continue
+            name = sp.get("likely_name") or sp.get("label") or "Unknown"
+            role = as_text(sp.get("role"))
+            pct = as_text(sp.get("speaking_percentage"))
+            sections.append(f"  - {as_text(name)}: {role} ({pct}% of dialogue)")
         sections.append("")
 
     # Polished Transcript
     sections.append("POLISHED TRANSCRIPT")
     sections.append("-" * 40)
-    sections.append(sanitize_for_legal(a.get("polished_transcript", "N/A")))
+    sections.append(as_text(sanitize_for_legal(as_text(a.get("polished_transcript"), "N/A")), "N/A"))
     sections.append("")
 
     # Speaker Utterances (raw with timestamps)
     if utts:
         sections.append("RAW SPEAKER TRANSCRIPT (WITH TIMESTAMPS)")
         sections.append("-" * 40)
-        for u in sorted(utts, key=lambda x: x.get("start_seconds") or 0):
+        def _start_key(item):
+            try:
+                return float(item.get("start_seconds") or 0)
+            except (TypeError, ValueError):
+                return 0.0
+        for u in sorted(utts, key=_start_key):
+            if not isinstance(u, dict):
+                continue
             ts = ""
-            if u.get("start_seconds") is not None:
-                m = int(u["start_seconds"] // 60)
-                s = int(u["start_seconds"] % 60)
-                ts = f"[{m}:{s:02d}] "
-            label = u.get("diarization_label", "Speaker")
-            sections.append(f"{ts}{label}: {u['text']}")
+            start = u.get("start_seconds")
+            if start is not None:
+                try:
+                    start_f = float(start)
+                    m = int(start_f // 60)
+                    s = int(start_f % 60)
+                    ts = f"[{m}:{s:02d}] "
+                except (TypeError, ValueError):
+                    ts = ""
+            label = as_text(u.get("diarization_label"), "Speaker")
+            sections.append(f"{ts}{label}: {as_text(u.get('text'))}")
         sections.append("")
 
     # Notes
     sections.append("EXPANDED NOTES")
     sections.append("-" * 40)
-    sections.append(sanitize_for_legal(a.get("expanded_notes", "N/A")))
+    sections.append(as_text(sanitize_for_legal(as_text(a.get("expanded_notes"), "N/A")), "N/A"))
 
-    return {"text": "\n".join(sections), "title": a.get("title", "export")}
+    return {"text": "\n".join(as_text(s) for s in sections), "title": as_text(a.get("title"), "export") or "export"}
 
 if __name__ == "__main__":
     _parts = []

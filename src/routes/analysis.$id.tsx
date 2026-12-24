@@ -14,7 +14,7 @@ import {
   Shield
 } from "lucide-react";
 import { toast } from "sonner";
-import { WORKER_URL } from "@/lib/worker";
+import { WORKER_URL, workerPostJson } from "@/lib/worker";
 
 export const Route = createFileRoute("/analysis/$id")({
   component: AnalysisPage,
@@ -33,6 +33,7 @@ type Analysis = {
   expanded_notes: string | null;
   likely_production_date: string | null;
   production_date_reasoning: string | null;
+  published_at: string | null;
   sentiment: any;
   error_message: string | null;
   raw_transcript: any;
@@ -741,14 +742,16 @@ function ExportButton({ analysisId, title }: { analysisId: string; title: string
   async function handleExport() {
     setExporting(true);
     try {
-      const res = await fetch(`${WORKER_URL}/export`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ analysis_id: analysisId }),
-      });
-      const data = await res.json();
+      const data = await workerPostJson<{ error?: string; text?: string; title?: string }>(
+        "/export",
+        { analysis_id: analysisId },
+      );
       if (data.error) {
         toast.error(data.error);
+        return;
+      }
+      if (!data.text) {
+        toast.error("Export returned no content");
         return;
       }
       // Download as text file
@@ -785,14 +788,16 @@ function ForensicExportButton({ analysisId, title }: { analysisId: string; title
   async function handleForensicExport() {
     setExporting(true);
     try {
-      const res = await fetch(`${WORKER_URL}/export-forensic`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ analysis_id: analysisId }),
-      });
-      const data = await res.json();
+      const data = await workerPostJson<{ error?: string; text?: string; title?: string }>(
+        "/export-forensic",
+        { analysis_id: analysisId },
+      );
       if (data.error) {
         toast.error(data.error);
+        return;
+      }
+      if (!data.text) {
+        toast.error("Forensic export returned no content");
         return;
       }
       const blob = new Blob([data.text], { type: "text/plain;charset=utf-8" });
@@ -948,12 +953,22 @@ function AnalysisPage() {
           </div>
         )}
 
-        {a.likely_production_date && (
+        {(a.likely_production_date || a.published_at) && (
           <div className="rounded-xl border border-border bg-surface/40 p-4 mb-6 flex gap-3 items-start">
             <Calendar className="h-4 w-4 text-muted-foreground mt-0.5 shrink-0" />
             <div>
-              <span className="text-sm font-medium">Likely recorded: </span>
-              <span className="text-sm">{a.likely_production_date}</span>
+              {a.published_at && (
+                <p className="text-sm">
+                  <span className="font-medium">YouTube upload date: </span>
+                  {new Date(a.published_at).toLocaleDateString()}
+                </p>
+              )}
+              {a.likely_production_date && (
+                <>
+                  <span className="text-sm font-medium">Likely recorded: </span>
+                  <span className="text-sm">{a.likely_production_date}</span>
+                </>
+              )}
               {a.production_date_reasoning && (
                 <p className="text-xs text-muted-foreground mt-1">{a.production_date_reasoning}</p>
               )}

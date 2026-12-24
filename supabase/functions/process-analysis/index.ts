@@ -250,8 +250,9 @@ async function callOpenAI(instructions: string, input: string): Promise<string> 
   return textBlock?.text ?? data.output_text ?? "";
 }
 
-async function generateInsights(transcript: string, title: string | null) {
-  const ctx = title ? `Video title: "${title}"\n\n` : "";
+async function generateInsights(transcript: string, title: string | null, publishedAt: string | null = null) {
+  const today = new Date().toISOString().slice(0, 10);
+  const ctx = `${title ? `Video title: "${title}"\n` : ""}Today's date: ${today}\n${publishedAt ? `YouTube upload/publish date: ${publishedAt}\n` : ""}\n`;
   const t = transcript.slice(0, 12000);
 
   // Framing prefix helps Azure content filters understand this is legitimate news analysis
@@ -271,7 +272,7 @@ async function generateInsights(transcript: string, title: string | null) {
       `${ctx}Transcript:\n${t}`
     ),
     callOpenAI(
-      NEWS_FRAME + `Analyze this news/media transcript for clues about when this content was produced or recorded (not published). Return ONLY valid JSON with no markdown fences: {"likely_production_date":"<date range>","reasoning":"<brief explanation>"}`,
+      NEWS_FRAME + `Today's date is ${today}. ${publishedAt ? `This YouTube video was uploaded/published on ${publishedAt}. The recording date cannot be after the upload date.` : "The YouTube upload date is unknown."} Do not assume the current year is 2023 or 2024. Analyze this news/media transcript for clues about when this content was produced or recorded (not published). Return ONLY valid JSON with no markdown fences: {"likely_production_date":"<date range>","reasoning":"<brief explanation>"}`,
       `${ctx}Transcript:\n${transcript.slice(0, 8000)}`
     ),
   ]);
@@ -305,7 +306,7 @@ Deno.serve(async (req) => {
   try { payload = await req.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
 
   const record = payload?.record ?? payload;
-  const { id: analysisId, youtube_url: youtubeUrl, youtube_id: existingYtId, title, user_id, status, pasted_transcript: pastedTranscript } = record ?? {};
+  const { id: analysisId, youtube_url: youtubeUrl, youtube_id: existingYtId, title, user_id, status, pasted_transcript: pastedTranscript, published_at: publishedAt } = record ?? {};
 
   if (!analysisId || !youtubeUrl) return new Response("Missing id or youtube_url", { status: 400 });
   if (status && status !== "pending") return new Response("Not pending, skipping", { status: 200 });
@@ -334,7 +335,7 @@ Deno.serve(async (req) => {
         console.log(`[${analysisId}] Using pasted/client transcript (${pastedTranscript.length} chars), skipping audio pipeline`);
         await setStatus(analysisId, "processing");
 
-        const insights = await generateInsights(pastedTranscript.trim(), title ?? null);
+        const insights = await generateInsights(pastedTranscript.trim(), title ?? null, publishedAt ?? null);
 
         await sb().from("analyses").update({
           status: "complete",
@@ -365,7 +366,7 @@ Deno.serve(async (req) => {
       const polishedTranscript = utterances.map((u) => `[${u.speaker}]: ${u.text}`).join("\n");
 
       await setStatus(analysisId, "processing");
-      const insights = await generateInsights(polishedTranscript, title ?? null);
+      const insights = await generateInsights(polishedTranscript, title ?? null, publishedAt ?? null);
 
       await sb().from("analyses").update({
         status: "complete",
