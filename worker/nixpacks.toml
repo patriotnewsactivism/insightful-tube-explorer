@@ -1,5 +1,0 @@
-[phases.setup]
-nixPkgs = ["python311", "ffmpeg", "nodejs_22", "yt-dlp"]
-
-[start]
-cmd = "python3.11 main.py"
