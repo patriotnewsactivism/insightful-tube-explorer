@@ -11,7 +11,7 @@ import { toast } from "sonner";
 import {
   Plus, Loader2, Play, ClipboardPaste, ChevronDown, ChevronUp,
   Zap, List, Search, BookOpen, Users, Filter, CheckCircle2, XCircle, Clock,
-  Calendar, Quote, AlertTriangle, BookMarked, Shield, RefreshCw
+  Calendar, Quote, AlertTriangle, BookMarked, Shield, RefreshCw, Trash2
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
@@ -48,6 +48,19 @@ function Dashboard() {
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [retryingFailed, setRetryingFailed] = useState(false);
+  const [clearingFailed, setClearingFailed] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  async function loadAnalyses() {
+    const { data, error } = await supabase
+      .from("analyses")
+      .select("id, youtube_url, title, channel, thumbnail_url, status, created_at, likely_production_date, evidence_hash, captured_at")
+      .order("created_at", { ascending: false });
+    if (error) toast.error(error.message);
+    else setAnalyses(data as Analysis[]);
+    setListLoading(false);
+  }
 
   useEffect(() => {
     if (!loading && !user) navigate({ to: "/auth" });
@@ -55,15 +68,7 @@ function Dashboard() {
 
   useEffect(() => {
     if (!user) return;
-    (async () => {
-      const { data, error } = await supabase
-        .from("analyses")
-        .select("id, youtube_url, title, channel, thumbnail_url, status, created_at, likely_production_date, evidence_hash, captured_at")
-        .order("created_at", { ascending: false });
-      if (error) toast.error(error.message);
-      else setAnalyses(data as Analysis[]);
-      setListLoading(false);
-    })();
+    loadAnalyses();
 
     // Subscribe to realtime updates for the analyses list
     const channel = supabase
@@ -75,6 +80,9 @@ function Dashboard() {
           setAnalyses((prev) =>
             prev.map((a) => (a.id === (payload.new as Analysis).id ? (payload.new as Analysis) : a))
           );
+        } else if (payload.eventType === "DELETE") {
+          const deletedId = (payload.old as { id?: string }).id;
+          if (deletedId) setAnalyses((prev) => prev.filter((a) => a.id !== deletedId));
         }
       })
       .subscribe();
@@ -250,7 +258,7 @@ function Dashboard() {
   }
 
   async function retryFailed() {
-    if (!user || retryingFailed) return;
+    if (!user || retryingFailed || clearingFailed) return;
     const failedIds = analyses.filter((a) => a.status === "failed").map((a) => a.id);
     if (failedIds.length === 0) return;
     setRetryingFailed(true);
@@ -271,6 +279,79 @@ function Dashboard() {
       toast.error(err.message ?? "Could not retry failed videos");
     } finally {
       setRetryingFailed(false);
+    }
+  }
+
+  async function clearFailed() {
+    if (!user || clearingFailed || retryingFailed) return;
+    const failedCount = analyses.filter((a) => a.status === "failed").length;
+    if (failedCount === 0) return;
+    const confirmed = window.confirm(
+      `Delete ${failedCount} failed video${failedCount !== 1 ? "s" : ""}? This cannot be undone.`,
+    );
+    if (!confirmed) return;
+    setClearingFailed(true);
+    try {
+      const { error } = await supabase
+        .from("analyses")
+        .delete()
+        .eq("user_id", user.id)
+        .eq("status", "failed");
+      if (error) throw error;
+      setAnalyses((prev) => prev.filter((a) => a.status !== "failed"));
+      await loadAnalyses();
+      toast.success(
+        `Deleted ${failedCount} failed video${failedCount !== 1 ? "s" : ""}`,
+      );
+    } catch (err: any) {
+      toast.error(err.message ?? "Could not delete failed videos");
+    } finally {
+      setClearingFailed(false);
+    }
+  }
+
+  async function retryOne(id: string) {
+    if (!user || retryingId || deletingId) return;
+    setRetryingId(id);
+    try {
+      const { error } = await supabase
+        .from("analyses")
+        .update({ status: "pending", error_message: null })
+        .eq("id", id)
+        .eq("user_id", user.id)
+        .eq("status", "failed");
+      if (error) throw error;
+      setAnalyses((prev) =>
+        prev.map((a) => (a.id === id ? { ...a, status: "pending" } : a)),
+      );
+      toast.success("Retry queued");
+    } catch (err: any) {
+      toast.error(err.message ?? "Could not retry this analysis");
+    } finally {
+      setRetryingId(null);
+    }
+  }
+
+  async function deleteOne(id: string, title: string | null) {
+    if (!user || deletingId || retryingId) return;
+    const label = title?.trim() || "this video";
+    if (!window.confirm(`Delete "${label}"? This cannot be undone.`)) return;
+    setDeletingId(id);
+    try {
+      const { error } = await supabase
+        .from("analyses")
+        .delete()
+        .eq("id", id)
+        .eq("user_id", user.id)
+        .eq("status", "failed");
+      if (error) throw error;
+      setAnalyses((prev) => prev.filter((a) => a.id !== id));
+      await loadAnalyses();
+      toast.success("Video deleted");
+    } catch (err: any) {
+      toast.error(err.message ?? "Could not delete this analysis");
+    } finally {
+      setDeletingId(null);
     }
   }
 
@@ -487,20 +568,36 @@ function Dashboard() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {counts.failed > 0 && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={retryFailed}
-                  disabled={retryingFailed}
-                >
-                  {retryingFailed ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5" />
-                  )}
-                  Retry Failed
-                </Button>
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={retryFailed}
+                    disabled={retryingFailed || clearingFailed}
+                  >
+                    {retryingFailed ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    Retry Failed
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={clearFailed}
+                    disabled={clearingFailed || retryingFailed}
+                  >
+                    {clearingFailed ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    Clear Failed
+                  </Button>
+                </>
               )}
               <div className="flex gap-1 p-1 bg-muted rounded-lg">
                 {(["all", "complete", "pending", "failed"] as const).map((s) => {
@@ -546,47 +643,83 @@ function Dashboard() {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filtered.map((a) => (
-              <Link
+              <div
                 key={a.id}
-                to="/analysis/$id"
-                params={{ id: a.id }}
                 className="group rounded-xl overflow-hidden border border-border bg-surface/40 hover:bg-surface/70 hover:border-primary/40 transition-all"
               >
-                <div className="aspect-video relative bg-muted overflow-hidden">
-                  {a.thumbnail_url && (
-                    <img src={a.thumbnail_url} alt={a.title ?? ""} className="h-full w-full object-cover" />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
-                  <div className={`absolute top-2 right-2 rounded-full backdrop-blur px-2 py-0.5 text-xs capitalize ${
-                    a.status === "complete" ? "bg-green-500/20 text-green-300" :
-                    a.status === "failed" ? "bg-red-500/20 text-red-300" :
-                    "bg-background/80"
-                  }`}>
-                    {["pending", "extracting", "transcribing", "processing"].includes(a.status) ? (
-                      <span className="flex items-center gap-1">
-                        <Loader2 className="h-3 w-3 animate-spin" /> {a.status}
-                      </span>
-                    ) : a.status}
+                <Link
+                  to="/analysis/$id"
+                  params={{ id: a.id }}
+                  className="block"
+                >
+                  <div className="aspect-video relative bg-muted overflow-hidden">
+                    {a.thumbnail_url && (
+                      <img src={a.thumbnail_url} alt={a.title ?? ""} className="h-full w-full object-cover" />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
+                    <div className={`absolute top-2 right-2 rounded-full backdrop-blur px-2 py-0.5 text-xs capitalize ${
+                      a.status === "complete" ? "bg-green-500/20 text-green-300" :
+                      a.status === "failed" ? "bg-red-500/20 text-red-300" :
+                      "bg-background/80"
+                    }`}>
+                      {["pending", "extracting", "transcribing", "processing"].includes(a.status) ? (
+                        <span className="flex items-center gap-1">
+                          <Loader2 className="h-3 w-3 animate-spin" /> {a.status}
+                        </span>
+                      ) : a.status}
+                    </div>
+                    <Play className="absolute inset-0 m-auto h-10 w-10 text-white/0 group-hover:text-white/90 transition-colors" />
                   </div>
-                  <Play className="absolute inset-0 m-auto h-10 w-10 text-white/0 group-hover:text-white/90 transition-colors" />
-                </div>
-                <div className="p-4">
-                  <h3 className="font-medium line-clamp-2 leading-snug">{a.title ?? a.youtube_url}</h3>
-                  <div className="flex items-center justify-between mt-1">
-                    <p className="text-xs text-muted-foreground">
-                      {a.channel} · {formatDistanceToNow(new Date(a.created_at), { addSuffix: true })}
-                    </p>
-                    <div className="flex items-center gap-1">
-                      {a.likely_production_date && (
-                        <span className="text-xs text-muted-foreground/60">{a.likely_production_date}</span>
-                      )}
-                      {a.evidence_hash && (
-                        <Shield className="h-3 w-3 text-emerald-500 flex-shrink-0" title="Forensic evidence preserved" />
-                      )}
+                  <div className="p-4">
+                    <h3 className="font-medium line-clamp-2 leading-snug">{a.title ?? a.youtube_url}</h3>
+                    <div className="flex items-center justify-between mt-1">
+                      <p className="text-xs text-muted-foreground">
+                        {a.channel} · {formatDistanceToNow(new Date(a.created_at), { addSuffix: true })}
+                      </p>
+                      <div className="flex items-center gap-1">
+                        {a.likely_production_date && (
+                          <span className="text-xs text-muted-foreground/60">{a.likely_production_date}</span>
+                        )}
+                        {a.evidence_hash && (
+                          <Shield className="h-3 w-3 text-emerald-500 flex-shrink-0" title="Forensic evidence preserved" />
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              </Link>
+                </Link>
+                {a.status === "failed" && (
+                  <div className="flex gap-2 px-4 pb-4">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => retryOne(a.id)}
+                      disabled={retryingId === a.id || deletingId === a.id || retryingFailed || clearingFailed}
+                    >
+                      {retryingId === a.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      Retry
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => deleteOne(a.id, a.title)}
+                      disabled={deletingId === a.id || retryingId === a.id || retryingFailed || clearingFailed}
+                    >
+                      {deletingId === a.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
+                      Delete
+                    </Button>
+                  </div>
+                )}
+              </div>
             ))}
           </div>
         )}
