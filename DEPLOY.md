@@ -32,6 +32,7 @@ curl -fsS http://127.0.0.1:8080/health
 | `SUPABASE_SERVICE_ROLE_KEY` | Service role key (server only) |
 | `DEEPGRAM_API_KEY` | Primary audio transcription |
 | `SUPADATA_API_KEY` | Caption fallback. **Set this on Contabo.** Datacenter IPs are often blocked by YouTube; Supadata avoids that path. Comma-separated keys and `SUPADATA_API_KEY_1`, `_2`, … also work. |
+| `SUPADATA_MIN_INTERVAL_SEC` | Optional. Minimum seconds between Supadata API calls per key (default `1.5`). Prevents Free-tier burst HTTP 429s during bulk batches. |
 | At least one of `MISTRAL_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY` | AI insights chain |
 | `STRIPE_SECRET_KEY` | Checkout / confirm |
 | `STRIPE_WEBHOOK_SECRET` | `/stripe/webhook` signature verification |
