@@ -11,7 +11,7 @@ import { toast } from "sonner";
 import {
   Plus, Loader2, Play, ClipboardPaste, ChevronDown, ChevronUp,
   Zap, List, Search, BookOpen, Users, Filter, CheckCircle2, XCircle, Clock,
-  Calendar, Quote, AlertTriangle, BookMarked, Shield
+  Calendar, Quote, AlertTriangle, BookMarked, Shield, RefreshCw
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
@@ -47,6 +47,7 @@ function Dashboard() {
   const [listLoading, setListLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [retryingFailed, setRetryingFailed] = useState(false);
 
   useEffect(() => {
     if (!loading && !user) navigate({ to: "/auth" });
@@ -248,6 +249,31 @@ function Dashboard() {
     toast.success(`${successCount} of ${urls.length} videos queued for analysis!`);
   }
 
+  async function retryFailed() {
+    if (!user || retryingFailed) return;
+    const failedIds = analyses.filter((a) => a.status === "failed").map((a) => a.id);
+    if (failedIds.length === 0) return;
+    setRetryingFailed(true);
+    try {
+      const { error } = await supabase
+        .from("analyses")
+        .update({ status: "pending", error_message: null })
+        .eq("user_id", user.id)
+        .eq("status", "failed");
+      if (error) throw error;
+      setAnalyses((prev) =>
+        prev.map((a) => (a.status === "failed" ? { ...a, status: "pending" } : a)),
+      );
+      toast.success(
+        `Retrying ${failedIds.length} failed video${failedIds.length !== 1 ? "s" : ""}`,
+      );
+    } catch (err: any) {
+      toast.error(err.message ?? "Could not retry failed videos");
+    } finally {
+      setRetryingFailed(false);
+    }
+  }
+
   // ── Filtering ──
   const filtered = analyses.filter((a) => {
     const matchesSearch =
@@ -276,6 +302,7 @@ function Dashboard() {
             <p className="mt-2 text-muted-foreground">
               {analyses.length} video{analyses.length !== 1 ? "s" : ""} analyzed
               {counts.pending > 0 && ` · ${counts.pending} processing`}
+              {counts.failed > 0 && ` · ${counts.failed} failed`}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -458,29 +485,47 @@ function Dashboard() {
                 className="pl-9"
               />
             </div>
-            <div className="flex gap-1 p-1 bg-muted rounded-lg">
-              {(["all", "complete", "pending", "failed"] as const).map((s) => {
-                const icons: Record<string, typeof CheckCircle2> = {
-                  all: Filter,
-                  complete: CheckCircle2,
-                  pending: Clock,
-                  failed: XCircle,
-                };
-                const Icon = icons[s];
-                return (
-                  <button
-                    key={s}
-                    onClick={() => setStatusFilter(s)}
-                    className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                      statusFilter === s ? "bg-background shadow-sm" : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    <Icon className="h-3 w-3" />
-                    <span className="capitalize">{s}</span>
-                    <span className="text-muted-foreground/60">({counts[s]})</span>
-                  </button>
-                );
-              })}
+            <div className="flex flex-wrap items-center gap-2">
+              {counts.failed > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={retryFailed}
+                  disabled={retryingFailed}
+                >
+                  {retryingFailed ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  Retry Failed
+                </Button>
+              )}
+              <div className="flex gap-1 p-1 bg-muted rounded-lg">
+                {(["all", "complete", "pending", "failed"] as const).map((s) => {
+                  const icons: Record<string, typeof CheckCircle2> = {
+                    all: Filter,
+                    complete: CheckCircle2,
+                    pending: Clock,
+                    failed: XCircle,
+                  };
+                  const Icon = icons[s];
+                  return (
+                    <button
+                      key={s}
+                      onClick={() => setStatusFilter(s)}
+                      className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                        statusFilter === s ? "bg-background shadow-sm" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <Icon className="h-3 w-3" />
+                      <span className="capitalize">{s}</span>
+                      <span className="text-muted-foreground/60">({counts[s]})</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         )}

@@ -834,6 +834,7 @@ function AnalysisPage() {
   const [a, setA] = useState<Analysis | null>(null);
   const [utterances, setUtterances] = useState<Utterance[]>([]);
   const [activeTab, setActiveTab] = useState<string>("summary");
+  const [retrying, setRetrying] = useState(false);
 
   useEffect(() => {
     if (!loading && !user) navigate({ to: "/auth" });
@@ -870,6 +871,25 @@ function AnalysisPage() {
   useEffect(() => {
     if (a?.status === "complete") fetchUtterances();
   }, [a?.status]);
+
+  async function retryFailedAnalysis() {
+    if (!a || a.status !== "failed" || retrying) return;
+    setRetrying(true);
+    try {
+      const { error } = await supabase
+        .from("analyses")
+        .update({ status: "pending", error_message: null })
+        .eq("id", a.id)
+        .eq("status", "failed");
+      if (error) throw error;
+      setA({ ...a, status: "pending", error_message: null });
+      toast.success("Retry queued");
+    } catch (err: any) {
+      toast.error(err.message ?? "Could not retry this analysis");
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   if (!a) {
     return (
@@ -946,9 +966,24 @@ function AnalysisPage() {
         {a.status === "failed" && (
           <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-6 mb-6 flex gap-3">
             <AlertCircle className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
-            <div>
+            <div className="flex-1">
               <p className="font-medium text-destructive">Processing failed</p>
               <p className="text-sm text-muted-foreground mt-1">{a.error_message ?? "An unknown error occurred."}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-3"
+                onClick={retryFailedAnalysis}
+                disabled={retrying}
+              >
+                {retrying ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Retry
+              </Button>
             </div>
           </div>
         )}

@@ -24,6 +24,9 @@ v19: Authenticate GET /analysis, drain in-flight jobs on shutdown, ignore
      placeholder Stripe price IDs.
 v20: Crash-proof CORS JSON errors for export, authenticate export routes,
      and ground recording-date inference in upload date + current date.
+v21: Pace Supadata calls per key, treat HTTP 429 as a transient rate limit
+     (retry + short cooldown), and park a key for 1h only on true quota
+     exhaustion. Clear stale error_message when a pending analysis is retried.
 """
 
 import os, json, time, hmac, hashlib, base64, tempfile, subprocess, re, uuid, io, html as html_mod, threading, signal
@@ -65,9 +68,9 @@ AI_PROVIDER      = ("mistral" if USE_MISTRAL else
 SUPADATA_API_KEY         = os.environ.get("SUPADATA_API_KEY", "")
 # ── Supadata key rotation (multiple keys, auto-rotate on quota exhaustion) ──
 # Keys may be comma-separated in SUPADATA_API_KEY and/or numbered
-# SUPADATA_API_KEY_1, SUPADATA_API_KEY_2, … When a key hits its allotment
-# (HTTP 429/402 or a quota/error message), it is parked for a 1h cooldown and
-# the next key is used automatically.
+# SUPADATA_API_KEY_1, SUPADATA_API_KEY_2, … True quota exhaustion (HTTP 402 or
+# usedCredits >= maxCredits) parks a key for a 1h cooldown and rotates. Transient
+# HTTP 429 rate limits are retried with backoff and only get a short cooldown.
 _sd_keys = [k.strip() for k in SUPADATA_API_KEY.split(",") if k.strip()] if SUPADATA_API_KEY else []
 _sd_n = 1
 while os.environ.get(f"SUPADATA_API_KEY_{_sd_n}"):
@@ -77,7 +80,17 @@ while os.environ.get(f"SUPADATA_API_KEY_{_sd_n}"):
     _sd_n += 1
 SUPADATA_KEYS = _sd_keys               # unique keys (list; empty = not configured)
 _supadata_exhausted = {}               # {key: expiry_unix_ts} — parked keys
+_supadata_last_call = {}               # {key: unix_ts} — last paced API call
 _supadata_lock = threading.Lock()
+try:
+    SUPADATA_MIN_INTERVAL_SEC = float(os.environ.get("SUPADATA_MIN_INTERVAL_SEC", "1.5"))
+except (TypeError, ValueError):
+    SUPADATA_MIN_INTERVAL_SEC = 1.5
+_SUPADATA_429_MAX_RETRIES = 3
+_SUPADATA_429_BACKOFFS = (2.0, 5.0, 10.0)
+_SUPADATA_SHORT_COOLDOWN_SEC = 30.0
+_SUPADATA_QUOTA_COOLDOWN_SEC = 3600.0
+_SUPADATA_RETRY_AFTER_CAP_SEC = 30.0
 DEEPGRAM_API_KEY         = os.environ.get("DEEPGRAM_API_KEY", "")
 # ── Stripe monetization (monthly / yearly / lifetime) ────────────────────────
 STRIPE_SECRET_KEY    = os.environ.get("STRIPE_SECRET_KEY", "")
@@ -171,7 +184,7 @@ def sb_insert(table, rows):
     except HTTPError as e:
         print(f"[sb_insert] {e.status}: {e.read()}")
 
-WORKER_VERSION = "v20"
+WORKER_VERSION = "v21"
 
 # ── Auth: verify a Supabase user JWT ─────────────────────────────────────────
 def bearer_token(header):
@@ -1052,14 +1065,14 @@ def enrich_analysis_metadata(analysis_id, video_id, title="", description="", pu
 
 # ── Supadata API (primary transcript source, with key rotation) ─────────────
 
-def _is_supadata_quota_exhausted(http_status, data):
-    """Detect whether a Supadata response signals quota/allotment exhaustion."""
-    if http_status in (429, 402):
-        return True
+def _supadata_error_blob(data):
+    """Flatten Supadata error fields into a lowercase string for matching."""
+    if data is None:
+        return ""
     if not isinstance(data, dict):
-        return False
+        return str(data).lower()
     err_bits = []
-    for field in ("error", "message", "detail"):
+    for field in ("error", "message", "detail", "code"):
         v = data.get(field)
         if isinstance(v, str):
             err_bits.append(v.lower())
@@ -1067,11 +1080,66 @@ def _is_supadata_quota_exhausted(http_status, data):
             err_bits.append((v.get("message", "") + " " + str(v.get("code", ""))).lower())
         elif isinstance(v, list):
             err_bits.append(" ".join(str(e) for e in v).lower())
-    blob = " ".join(err_bits)
-    quota_terms = ("quota", "rate limit", "limit exceeded", "exceeded", "allotment",
-                   "usage limit", "monthly", "too many requests", "credits",
-                   "insufficient", "plan limit")
-    return any(term in blob for term in quota_terms)
+        elif v is not None:
+            err_bits.append(str(v).lower())
+    return " ".join(err_bits)
+
+
+def _is_supadata_rate_limited(http_status, data):
+    """True for burst/rate-limit responses, including HTTP 429 limit-exceeded."""
+    if http_status == 429:
+        return True
+    blob = _supadata_error_blob(data)
+    rate_terms = ("limit-exceeded", "rate limit", "rate-limit", "too many requests")
+    return any(term in blob for term in rate_terms)
+
+
+def _is_supadata_billing_exhausted(http_status, data):
+    """True for payment/quota errors that should park a key, excluding 429 bursts."""
+    if http_status == 402:
+        return True
+    blob = _supadata_error_blob(data)
+    billing_terms = (
+        "out of credits", "insufficient credits", "no credits remaining",
+        "payment required", "quota exhausted", "quota exceeded",
+        "credit limit reached", "plan limit reached", "billing",
+    )
+    return any(term in blob for term in billing_terms)
+
+
+def _is_supadata_quota_exhausted(http_status, data):
+    """Detect true quota/allotment exhaustion. HTTP 429 is a rate limit, not quota."""
+    if _is_supadata_rate_limited(http_status, data) and http_status != 402:
+        return False
+    return _is_supadata_billing_exhausted(http_status, data)
+
+
+def _supadata_credit_counts(me):
+    """Return (used, max) credit counts from a GET /me payload, or (None, None)."""
+    if not isinstance(me, dict):
+        return None, None
+    used = me.get("usedCredits", me.get("used_credits"))
+    maxc = me.get("maxCredits", me.get("max_credits"))
+    credits = me.get("credits")
+    if isinstance(credits, dict):
+        if used is None:
+            used = credits.get("used", credits.get("usedCredits", credits.get("used_credits")))
+        if maxc is None:
+            maxc = credits.get("max", credits.get("maxCredits", credits.get("max_credits", credits.get("limit"))))
+    try:
+        used_n = float(used) if used is not None else None
+        max_n = float(maxc) if maxc is not None else None
+    except (TypeError, ValueError):
+        return None, None
+    return used_n, max_n
+
+
+def _supadata_credits_exhausted(me):
+    """True when GET /me reports usedCredits >= maxCredits."""
+    used, maxc = _supadata_credit_counts(me)
+    if used is None or maxc is None:
+        return False
+    return used >= maxc
 
 
 def _supadata_active_key():
@@ -1084,10 +1152,73 @@ def _supadata_active_key():
     return None, -1
 
 
+def _supadata_wait_for_slot(key):
+    """Block until this key may issue another Supadata API call."""
+    try:
+        interval = float(SUPADATA_MIN_INTERVAL_SEC)
+    except (TypeError, ValueError):
+        interval = 1.5
+    if not key or interval <= 0:
+        return
+    while True:
+        with _supadata_lock:
+            now = time.time()
+            last = _supadata_last_call.get(key)
+            if last is None or (now - last) >= interval:
+                _supadata_last_call[key] = now
+                return
+            wait = interval - (now - last)
+        time.sleep(max(wait, 0.0))
+
+
+def _parse_retry_after(headers):
+    """Parse a Retry-After header (delta-seconds or HTTP-date) into seconds."""
+    if not headers:
+        return None
+    for line in str(headers).splitlines():
+        if ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        if name.strip().lower() != "retry-after":
+            continue
+        value = value.strip()
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            try:
+                from email.utils import parsedate_to_datetime
+                dt = parsedate_to_datetime(value)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return max(0.0, dt.timestamp() - time.time())
+            except Exception:
+                return None
+    return None
+
+
+def _split_curl_headers_body(raw):
+    """Split curl -D - output into (headers, body), keeping the last response."""
+    text = (raw or "").replace("\r\n", "\n")
+    while text.startswith("HTTP/"):
+        parts = text.split("\n\n", 1)
+        if len(parts) == 1:
+            return parts[0], ""
+        headers, rest = parts
+        if rest.startswith("HTTP/"):
+            text = rest
+            continue
+        return headers, rest
+    return "", text
+
+
 def _supadata_request(url, key):
-    """Single Supadata curl call with one key. Returns (data, http_status, exhausted)."""
+    """Single Supadata curl call with one key.
+
+    Returns (data, http_status, retry_after_seconds). retry_after is None when
+    the header is absent."""
     cmd = [
         "curl", "-s", "-m", "30",
+        "-D", "-",
         "-w", "\n__HTTP__%{http_code}",
         "-H", f"x-api-key: {key}",
         "-H", "Accept: application/json",
@@ -1098,60 +1229,107 @@ def _supadata_request(url, key):
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
         if result.returncode != 0:
             print(f"[supadata] curl failed (rc={result.returncode}): {result.stderr[:200]}")
-            return None, 0, False
+            return None, 0, None
         output = result.stdout.strip()
         if not output:
-            return None, 0, False
-        body, _, status_str = output.rpartition("__HTTP__")
-        body = body.strip()
+            return None, 0, None
+        raw, _, status_str = output.rpartition("__HTTP__")
         http_status = int(status_str.strip()) if status_str.strip().isdigit() else 0
+        headers, body = _split_curl_headers_body(raw.strip())
+        retry_after = _parse_retry_after(headers)
+        body = body.strip()
         if not body:
-            return None, http_status, False
+            return None, http_status, retry_after
         try:
             data = json.loads(body)
         except json.JSONDecodeError as e:
             print(f"[supadata] JSON error: {e}, body: {body[:200]}")
-            return None, http_status, False
-        return data, http_status, _is_supadata_quota_exhausted(http_status, data)
+            return None, http_status, retry_after
+        return data, http_status, retry_after
     except subprocess.TimeoutExpired:
         print("[supadata] curl timed out")
-        return None, 0, False
+        return None, 0, None
     except Exception as e:
         print(f"[supadata] curl exception: {e}")
-        return None, 0, False
+        return None, 0, None
+
+
+def _park_supadata_key(key, seconds, exhausted=False, http_status=0, data=None):
+    """Park a key until now+seconds. True quota exhaustion also writes telemetry."""
+    with _supadata_lock:
+        _supadata_exhausted[key] = time.time() + seconds
+    if exhausted:
+        _log_supadata_key_status(key, exhausted=True, http_status=http_status, data=data)
 
 
 def _supadata_curl(url):
-    """Call Supadata API via curl with automatic key rotation on quota exhaustion.
+    """Call Supadata API via curl with pacing, 429 retries, and key rotation.
 
-    Cloudflare blocks urllib, so we use curl. Tries the active key; if the
-    response signals allotment exhaustion, parks that key (1h cooldown), writes
-    telemetry to the supadata_key_status table (for APEX monitoring), and retries
-    with the next key. Returns parsed JSON or None."""
+    Cloudflare blocks urllib, so we use curl. Calls for a given key are spaced
+    by SUPADATA_MIN_INTERVAL_SEC. HTTP 429 is retried with backoff; the key is
+    parked for 1h only on true quota exhaustion (402 or usedCredits >= maxCredits).
+    Persistent 429s with remaining credits get a short cooldown and rotate.
+    Returns parsed JSON or None."""
     if not SUPADATA_KEYS:
         return None
     for _ in range(len(SUPADATA_KEYS)):
         with _supadata_lock:
             key, idx = _supadata_active_key()
-            was_exhausted = key in _supadata_exhausted if key else False
+            was_parked = bool(key and key in _supadata_exhausted)
         if key is None:
             print("[supadata] All keys exhausted — falling back to captions")
             return None
-        data, http_status, exhausted = _supadata_request(url, key)
-        if data is not None and not exhausted:
-            if was_exhausted:  # was on cooldown, now recovered — log + clear
-                with _supadata_lock:
-                    _supadata_exhausted.pop(key, None)
-                _log_supadata_key_status(key, recovered=True)
+
+        rotated = False
+        for attempt in range(_SUPADATA_429_MAX_RETRIES + 1):
+            _supadata_wait_for_slot(key)
+            data, http_status, retry_after = _supadata_request(url, key)
+
+            if _is_supadata_billing_exhausted(http_status, data):
+                _park_supadata_key(
+                    key, _SUPADATA_QUOTA_COOLDOWN_SEC, exhausted=True,
+                    http_status=http_status, data=data,
+                )
+                print(f"[supadata] Key #{idx + 1} quota exhausted (HTTP {http_status}); rotating to next")
+                rotated = True
+                break
+
+            if _is_supadata_rate_limited(http_status, data):
+                if attempt < _SUPADATA_429_MAX_RETRIES:
+                    if retry_after is None:
+                        wait = _SUPADATA_429_BACKOFFS[min(attempt, len(_SUPADATA_429_BACKOFFS) - 1)]
+                    else:
+                        wait = retry_after
+                    wait = min(max(float(wait), 0.0), _SUPADATA_RETRY_AFTER_CAP_SEC)
+                    print(f"[supadata] Key #{idx + 1} rate-limited (HTTP {http_status}); "
+                          f"retry {attempt + 1}/{_SUPADATA_429_MAX_RETRIES} in {wait:.1f}s")
+                    time.sleep(wait)
+                    continue
+                me = _supadata_check_quota(key)
+                if _supadata_credits_exhausted(me):
+                    _park_supadata_key(
+                        key, _SUPADATA_QUOTA_COOLDOWN_SEC, exhausted=True,
+                        http_status=http_status, data=data,
+                    )
+                    print(f"[supadata] Key #{idx + 1} quota exhausted after 429 retries "
+                          f"(usedCredits>=maxCredits); rotating to next")
+                else:
+                    _park_supadata_key(key, _SUPADATA_SHORT_COOLDOWN_SEC, exhausted=False)
+                    print(f"[supadata] Key #{idx + 1} still rate-limited with credits remaining; "
+                          f"{int(_SUPADATA_SHORT_COOLDOWN_SEC)}s cooldown, rotating to next")
+                rotated = True
+                break
+
+            if data is not None and (http_status == 0 or http_status < 400):
+                if was_parked:
+                    with _supadata_lock:
+                        _supadata_exhausted.pop(key, None)
+                    _log_supadata_key_status(key, recovered=True)
+                return data
+            # Non-rate-limit failure (network/parse/4xx) — don't penalize the key
             return data
-        if exhausted:
-            with _supadata_lock:
-                _supadata_exhausted[key] = time.time() + 3600  # 1h cooldown
-            _log_supadata_key_status(key, exhausted=True, http_status=http_status, data=data)
-            print(f"[supadata] Key #{idx + 1} exhausted (HTTP {http_status}); rotating to next")
+        if rotated:
             continue
-        # Non-exhaustion failure (network/parse) — don't penalize the key
-        return data
     return None
 
 
@@ -1172,6 +1350,7 @@ def _supadata_check_quota(key):
     Not a billable call, so it works even when the transcript quota is exhausted."""
     if not key:
         return None
+    _supadata_wait_for_slot(key)
     cmd = [
         "curl", "-s", "-m", "15", "-w", "\n__HTTP__%{http_code}",
         "-H", f"x-api-key: {key}",
@@ -2303,6 +2482,9 @@ def run_pipeline(record):
     user_id = record.get("user_id")
     t_start = time.time()
     print(f"[worker] Starting pipeline for {analysis_id} url={youtube_url}")
+    # Retried analyses are reset to pending; drop the previous failure text so
+    # the UI does not keep showing a stale error while the new run proceeds.
+    sb_patch("analyses", {"id": analysis_id}, {"error_message": None})
 
     try:
         # ── Check for pasted transcript first ──
@@ -2463,6 +2645,7 @@ def run_pipeline(record):
         # raw_transcript field (JSONB) = source metadata + raw caption/audio text
         sb_patch("analyses", {"id": analysis_id}, {
             "status": "complete",
+            "error_message": None,
             "raw_transcript": {
                 **raw_data,
                 "raw_text": raw_transcript_text,
@@ -3294,7 +3477,7 @@ def pending_poller(interval=20):
                 if _shutdown.is_set():
                     break
                 claimed = _sb_rest(f"analyses?id=eq.{record['id']}&status=eq.pending", method="PATCH",
-                                   data={"status": "processing"}, prefer="return=representation")
+                                   data={"status": "processing", "error_message": None}, prefer="return=representation")
                 if claimed:
                     print(f"[poller] claimed {record['id']} — starting pipeline")
                     if not start_tracked_job("pipeline", record["id"], run_pipeline, (record,)):

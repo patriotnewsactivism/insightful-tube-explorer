@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from http.client import HTTPConnection
@@ -424,6 +425,174 @@ class DateInferenceTests(unittest.TestCase):
             )
         self.assertIn("November 2, 2026", insights["likely_production_date"])
         self.assertNotEqual(insights["likely_production_date"], "February 2024 to April 2024")
+
+
+class SupadataRateLimitTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_keys = list(main.SUPADATA_KEYS)
+        self._orig_interval = main.SUPADATA_MIN_INTERVAL_SEC
+        main.SUPADATA_KEYS = ["key-aaaa", "key-bbbb"]
+        main.SUPADATA_MIN_INTERVAL_SEC = 0
+        main._supadata_exhausted.clear()
+        main._supadata_last_call.clear()
+
+    def tearDown(self):
+        main.SUPADATA_KEYS = self._orig_keys
+        main.SUPADATA_MIN_INTERVAL_SEC = self._orig_interval
+        main._supadata_exhausted.clear()
+        main._supadata_last_call.clear()
+
+    def test_http_429_is_rate_limit_not_quota_exhaustion(self):
+        self.assertTrue(main._is_supadata_rate_limited(429, {"error": "limit-exceeded"}))
+        self.assertFalse(main._is_supadata_quota_exhausted(429, {"error": "limit-exceeded"}))
+        self.assertTrue(main._is_supadata_quota_exhausted(402, {"error": "payment required"}))
+
+    def test_concurrent_supadata_curl_calls_are_paced(self):
+        main.SUPADATA_MIN_INTERVAL_SEC = 0.12
+        call_times = []
+        lock = threading.Lock()
+
+        def fake_request(url, key):
+            with lock:
+                call_times.append(time.time())
+            return {"ok": True, "url": url}, 200, None
+
+        errors = []
+
+        def _call():
+            try:
+                result = main._supadata_curl("https://api.supadata.ai/v1/youtube/transcript?videoId=abcdefghijk")
+                if not result or not result.get("ok"):
+                    errors.append(result)
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.object(main, "_supadata_request", side_effect=fake_request), patch.object(
+            main, "_log_supadata_key_status"
+        ):
+            threads = [threading.Thread(target=_call) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(call_times), 4)
+        ordered = sorted(call_times)
+        for earlier, later in zip(ordered, ordered[1:]):
+            self.assertGreaterEqual(later - earlier, 0.10)
+
+    def test_transient_429_with_remaining_credits_retries_without_hour_lockout(self):
+        attempts = {"n": 0}
+
+        def fake_request(url, key):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return {"error": "limit-exceeded", "message": "Too many requests"}, 429, 0
+            return {"content": "hello transcript"}, 200, None
+
+        with patch.object(main, "_supadata_request", side_effect=fake_request), patch.object(
+            main, "_supadata_check_quota", return_value={"usedCredits": 103, "maxCredits": 225}
+        ) as quota, patch.object(main, "_log_supadata_key_status") as telemetry, patch.object(
+            main.time, "sleep"
+        ):
+            result = main._supadata_curl("https://api.supadata.ai/v1/youtube/transcript?videoId=abcdefghijk")
+
+        self.assertEqual(result, {"content": "hello transcript"})
+        self.assertEqual(attempts["n"], 2)
+        self.assertNotIn("key-aaaa", main._supadata_exhausted)
+        quota.assert_not_called()
+        telemetry.assert_not_called()
+
+    def test_http_402_parks_key_for_one_hour_and_rotates(self):
+        def fake_request(url, key):
+            if key == "key-aaaa":
+                return {"error": "payment required"}, 402, None
+            return {"content": "from second key"}, 200, None
+
+        before = time.time()
+        with patch.object(main, "_supadata_request", side_effect=fake_request), patch.object(
+            main, "_log_supadata_key_status"
+        ) as telemetry:
+            result = main._supadata_curl("https://api.supadata.ai/v1/youtube/transcript?videoId=abcdefghijk")
+
+        self.assertEqual(result, {"content": "from second key"})
+        parked_until = main._supadata_exhausted.get("key-aaaa")
+        self.assertIsNotNone(parked_until)
+        self.assertGreaterEqual(parked_until - before, 3500)
+        self.assertLessEqual(parked_until - before, 3700)
+        self.assertNotIn("key-bbbb", main._supadata_exhausted)
+        telemetry.assert_called()
+        self.assertTrue(telemetry.call_args.kwargs.get("exhausted") or telemetry.call_args[1].get("exhausted"))
+
+    def test_429_after_retries_with_exhausted_credits_parks_and_rotates(self):
+        def fake_request(url, key):
+            if key == "key-aaaa":
+                return {"error": "limit-exceeded"}, 429, 0
+            return {"content": "rotated"}, 200, None
+
+        def fake_quota(key):
+            if key == "key-aaaa":
+                return {"usedCredits": 225, "maxCredits": 225}
+            return {"usedCredits": 10, "maxCredits": 225}
+
+        before = time.time()
+        with patch.object(main, "_supadata_request", side_effect=fake_request), patch.object(
+            main, "_supadata_check_quota", side_effect=fake_quota
+        ), patch.object(main, "_log_supadata_key_status") as telemetry, patch.object(main.time, "sleep"):
+            result = main._supadata_curl("https://api.supadata.ai/v1/youtube/transcript?videoId=abcdefghijk")
+
+        self.assertEqual(result, {"content": "rotated"})
+        parked_until = main._supadata_exhausted.get("key-aaaa")
+        self.assertIsNotNone(parked_until)
+        self.assertGreaterEqual(parked_until - before, 3500)
+        telemetry.assert_called()
+
+    def test_persistent_429_with_remaining_credits_uses_short_cooldown(self):
+        def fake_request(url, key):
+            if key == "key-aaaa":
+                return {"error": "limit-exceeded"}, 429, 0
+            return {"content": "other key"}, 200, None
+
+        before = time.time()
+        with patch.object(main, "_supadata_request", side_effect=fake_request), patch.object(
+            main, "_supadata_check_quota", return_value={"usedCredits": 103, "maxCredits": 225}
+        ), patch.object(main, "_log_supadata_key_status") as telemetry, patch.object(main.time, "sleep"):
+            result = main._supadata_curl("https://api.supadata.ai/v1/youtube/transcript?videoId=abcdefghijk")
+
+        self.assertEqual(result, {"content": "other key"})
+        parked_until = main._supadata_exhausted.get("key-aaaa")
+        self.assertIsNotNone(parked_until)
+        remaining = parked_until - before
+        self.assertGreaterEqual(remaining, 20)
+        self.assertLess(remaining, 120)
+        exhausted_calls = [
+            call for call in telemetry.call_args_list
+            if call.kwargs.get("exhausted") or (len(call.args) > 1 and call.args[1] is True)
+        ]
+        self.assertEqual(exhausted_calls, [])
+
+
+class RetryPendingAnalysisTests(unittest.TestCase):
+    def test_retried_pipeline_clears_stale_error_message(self):
+        patches = []
+
+        def fake_patch(table, match, data):
+            patches.append(data)
+
+        record = {
+            "id": "retry-1",
+            "youtube_url": "https://example.com/not-a-youtube-url",
+            "pasted_transcript": "",
+            "error_message": "Could not extract transcript.",
+        }
+        with patch.object(main, "sb_patch", side_effect=fake_patch), patch.object(
+            main, "sb_get", return_value=[]
+        ), patch.object(main, "fail_analysis") as failed:
+            main.run_pipeline(record)
+
+        self.assertEqual(patches[0], {"error_message": None})
+        failed.assert_called_once()
 
 
 if __name__ == "__main__":
